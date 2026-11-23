@@ -298,6 +298,15 @@ struct Panel {
     steam_pending: HashSet<String>,
     steam_tx: std::sync::mpsc::Sender<(String, Option<Arc<RenderImage>>)>,
     steam_rx: std::sync::mpsc::Receiver<(String, Option<Arc<RenderImage>>)>,
+    /// 轮询循环（[`Panel::start_poll`]）是否还活着。
+    ///
+    /// GPUI 的 `spawn_in` future 只剩一个退出路径：`this.update` 返回 `Err`（窗口 / view
+    /// 弱引用失效）。它一退出，图标回填 / 光标闪烁 / 状态提示回落全部停摆，面板却看上去
+    /// 还在（2026-11-23 开机后实测：窗口可见，连拍 4 张截图 md5 完全相同）。
+    /// `render` 里发现它是 false 就重起一条（[`Panel::ensure_poll`]）。
+    poll_alive: Arc<std::sync::atomic::AtomicBool>,
+    /// 上一次起轮询的时刻（重启节流用）
+    poll_started_at: Option<std::time::Instant>,
 }
 
 /// 面板的外观开关（`[gui]` 里那几项），打包传进来免得 `Panel::new` 参数爆炸。
@@ -372,9 +381,113 @@ impl Panel {
         let focus = cx.focus_handle();
         window.focus(&focus);
 
+        // 轮询循环：查询结果 / 图标 / favicon / Steam / 光标闪烁全在它里面。
+        // 它一死面板就「看着还在、什么都不更新」，所以抽成方法让 `render` 能重起（`ensure_poll`）。
+        let poll_alive = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        Self::start_poll(poll_alive.clone(), window, cx);
+
+        Self {
+            app,
+            palette,
+            focus,
+            scroll_y: 0.0,
+            scroll_target: 0.0,
+            scroll_viewport: 0.0,
+            scroll_max: 0.0,
+            animations,
+            frame_applied: false,
+            always_on_top,
+            rounded,
+            acrylic_on,
+            marker_y: 0.0,
+            marker_target: 0.0,
+            marker_from: 0.0,
+            marker_start: std::time::Instant::now(),
+            scroll_from: 0.0,
+            scroll_start: std::time::Instant::now(),
+            marker_moving: false,
+            chip_from: None,
+            chip_fade_start: std::time::Instant::now(),
+            chip_settled_at: std::time::Instant::now(),
+            caret_x: 0.0,
+            caret_target: 0.0,
+            caret_height: style::INPUT_SIZE,
+            caret_top: (style::INPUT_HEIGHT - style::INPUT_SIZE) / 2.0,
+            last_selected: None,
+            help: false,
+            text_block: None,
+            wheel_accum: 0.0,
+            cursor_on: true,
+            blink_at: std::time::Instant::now() + Duration::from_millis(500),
+            preedit: None,
+            hint_open: false,
+            window_active: true,
+            list_mode: false,
+            menu: None,
+            was_empty: true,
+            row_metrics: RowMetrics {
+                title: 0.0,
+                note: 0.0,
+                state: 0.0,
+                secondary: 0.0,
+            },
+            scale: 1.0,
+            opacity,
+            max_height,
+            icons: HashMap::new(),
+            icon_task_tx,
+            icon_rx,
+            icon_pending: HashSet::new(),
+            web_favicon,
+            favicons: HashMap::new(),
+            favicon_pending: HashSet::new(),
+            favicon_tx,
+            favicon_rx,
+            scroll_started: std::time::Instant::now(),
+            reveal_started: std::time::Instant::now(),
+            was_compact: true,
+            logged_rows: usize::MAX,
+            logged_input: String::new(),
+            status_seen: None,
+            custom_icons,
+            opaque_fallback: !acrylic::transparency_available(),
+            acrylic_refresh: false,
+            steam_pending: HashSet::new(),
+            steam_tx,
+            steam_rx,
+            poll_alive,
+            poll_started_at: Some(std::time::Instant::now()),
+        }
+    }
+
+    /// 起一条后台轮询循环：查询结果 / 图标 / favicon / Steam 封面 / 光标闪烁全在它里面。
+    ///
+    /// **它是这些状态的唯一驱动**，一旦退出面板就「看着还在、什么都不更新」：
+    /// 图标全是 chip、光标定住不闪、状态提示不回落、列表不再刷新（2026-11-23 开机后
+    /// 实测：窗口可见，但连拍 4 张截图 md5 完全相同）。会让它退出的只有
+    /// `this.update` 返回 `Err`（窗口 / view 的弱引用失效），所以 `render` 里发现
+    /// `alive == false` 就重起一条（[`Panel::ensure_poll`]）。
+    fn start_poll(
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        alive.store(true, std::sync::atomic::Ordering::Release);
+        debug_log("poll: start");
         // 后台结果走 mpsc（`App::drain_events`），GPUI 没有 channel 唤醒，
         // 只能轻量轮询：查询中 16ms，空闲 120ms。拿到结果就 notify 一次。
         cx.spawn_in(window, async move |this, cx| {
+            // 自测开关：`TUPA_POLL_SELFTEST=1` 时让第一条循环立刻退出，用来验证
+            // `render` 里的自愈（`ensure_poll`）真能把链续上。出现且只出现一次。
+            if std::env::var("TUPA_POLL_SELFTEST").is_ok() {
+                static FAULTED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !FAULTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    alive.store(false, std::sync::atomic::Ordering::Release);
+                    debug_log("poll: selftest 注入故障，主动退出");
+                    return;
+                }
+            }
             // 初始就是 pending：上面刚调过 `app.refresh()`，第一轮要尽早取结果，
             // 别先睡 120ms 才去 drain（呼出时列表白白空一瞬）
             let mut pending = true;
@@ -474,142 +587,98 @@ impl Panel {
 
                     let was_pending = panel.app.pending;
                     panel.app.drain_events();
-                    // 应用图标：worker 线程提取完送回来（失败也记下来，别每帧重试）。
-                    // 本地没图且是 Steam 游戏 → 交给已有的 CDN 通道再试一次。
-                    let mut got_icon = false;
-                    while let Ok((command, icon)) = panel.icon_rx.try_recv() {
-                        panel.icon_pending.remove(&command);
-                        // 先落缓存（**失败也存 `None`**）：否则下一帧 `prefetch_icons` 会重新
-                        // 排队。Steam 项（本地无 exe）每次都会走 CDN 兜底，失败后再排队就是
-                        // 无限 spawn 线程 —— 2026-11-20 日志里同一条 `How to Fish` 反复 BEGIN/NONE。
-                        let failed = icon.is_none();
-                        panel.icons.insert(command.clone(), icon);
-                        got_icon = true;
-                        // 本地没图且是 Steam 游戏 → 交给已有的 CDN 通道再试一次
-                        // （回来会覆盖这里的 `None`；失败就永久留 `None`）
-                        if failed
-                            && steamicon::appid(&command).is_some()
-                            && !panel.steam_pending.contains(&command)
-                        {
-                            panel.steam_pending.insert(command.clone());
-                            let tx = panel.steam_tx.clone();
-                            std::thread::spawn(move || {
-                                let icon = steamicon::fetch(&command);
-                                let _ = tx.send((command, icon));
-                            });
-                        }
-                    }
-                    if got_icon {
-                        cx.notify();
-                    }
-                    // favicon：后台线程抓完就从 channel 收回来（拉不回来的不放进来，
-                    // 行上继续显示地球）
-                    let mut got_favicon = false;
-                    while let Ok((host, icon)) = panel.favicon_rx.try_recv() {
-                        panel.favicon_pending.remove(&host);
-                        if let Some(icon) = icon {
-                            panel.favicons.insert(host, icon);
-                            got_favicon = true;
-                        }
-                    }
-                    if got_favicon {
-                        cx.notify();
-                    }
-                    // Steam：后台拉的 CDN 封面回来了就替换掉「没有图标」的占位
-                    let mut got_steam = false;
-                    while let Ok((command, icon)) = panel.steam_rx.try_recv() {
-                        panel.steam_pending.remove(&command);
-                        if let Some(icon) = icon {
-                            panel.icons.insert(command, Some(icon));
-                            got_steam = true;
-                        }
-                    }
-                    if got_steam {
-                        cx.notify();
-                    }
+                    // 图标 / favicon / Steam 封面的收取抽成方法：`render` 里也调一次，
+                    // 这样即使这条循环哪天又挂了，只要有一次重绘图标也能补上。
+                    let got_background = panel.collect_background();
                     let now_pending = panel.app.pending;
-                    if was_pending != now_pending {
+                    if got_background || was_pending != now_pending {
                         cx.notify();
                     }
                     now_pending
                 }) {
                     Ok(next) => pending = next,
-                    Err(_) => break, // 窗口和 view 都没了
+                    Err(_) => {
+                        // 窗口 / view 的弱引用失效（开机时 DPI 变化重建窗口就会碰到）：
+                        // 退出后由 `render` 里的 `ensure_poll` 重起一条。
+                        debug_log("poll: window context 失效，退出");
+                        break;
+                    }
                 }
             }
+            alive.store(false, std::sync::atomic::Ordering::Release);
+            debug_log("poll: exit");
         })
         .detach();
+    }
 
-        Self {
-            app,
-            palette,
-            focus,
-            scroll_y: 0.0,
-            scroll_target: 0.0,
-            scroll_viewport: 0.0,
-            scroll_max: 0.0,
-            animations,
-            frame_applied: false,
-            always_on_top,
-            rounded,
-            acrylic_on,
-            marker_y: 0.0,
-            marker_target: 0.0,
-            marker_from: 0.0,
-            marker_start: std::time::Instant::now(),
-            scroll_from: 0.0,
-            scroll_start: std::time::Instant::now(),
-            marker_moving: false,
-            chip_from: None,
-            chip_fade_start: std::time::Instant::now(),
-            chip_settled_at: std::time::Instant::now(),
-            caret_x: 0.0,
-            caret_target: 0.0,
-            caret_height: style::INPUT_SIZE,
-            caret_top: (style::INPUT_HEIGHT - style::INPUT_SIZE) / 2.0,
-            last_selected: None,
-            help: false,
-            text_block: None,
-            wheel_accum: 0.0,
-            cursor_on: true,
-            blink_at: std::time::Instant::now() + Duration::from_millis(500),
-            preedit: None,
-            hint_open: false,
-            window_active: true,
-            list_mode: false,
-            menu: None,
-            was_empty: true,
-            row_metrics: RowMetrics {
-                title: 0.0,
-                note: 0.0,
-                state: 0.0,
-                secondary: 0.0,
-            },
-            scale: 1.0,
-            opacity,
-            max_height,
-            icons: HashMap::new(),
-            icon_task_tx,
-            icon_rx,
-            icon_pending: HashSet::new(),
-            web_favicon,
-            favicons: HashMap::new(),
-            favicon_pending: HashSet::new(),
-            favicon_tx,
-            favicon_rx,
-            scroll_started: std::time::Instant::now(),
-            reveal_started: std::time::Instant::now(),
-            was_compact: true,
-            logged_rows: usize::MAX,
-            logged_input: String::new(),
-            status_seen: None,
-            custom_icons,
-            opaque_fallback: !acrylic::transparency_available(),
-            acrylic_refresh: false,
-            steam_pending: HashSet::new(),
-            steam_tx,
-            steam_rx,
+    /// 收后台送回来的图标 / favicon / Steam 封面（**失败也记下来**，别每帧重试）。
+    ///
+    /// 返回「有没有新东西」：轮询循环据此决定要不要 `notify`；`render` 里也调一次
+    /// （不 notify），这样即使那条循环哪天又挂了，只要有一次重绘图标也能补上。
+    fn collect_background(&mut self) -> bool {
+        let mut got = false;
+        // 应用图标：worker 线程提取完送回来（失败也回一个 `None`）
+        while let Ok((command, icon)) = self.icon_rx.try_recv() {
+            self.icon_pending.remove(&command);
+            // 先落缓存（**失败也存 `None`**）：否则下一帧 `prefetch_icons` 会重新排队。
+            // Steam 项（本地无 exe）每次都会走 CDN 兜底，失败后再排队就是无限 spawn 线程
+            // —— 2026-11-20 日志里同一条 `How to Fish` 反复 BEGIN/NONE。
+            let failed = icon.is_none();
+            self.icons.insert(command.clone(), icon);
+            got = true;
+            // 本地没图且是 Steam 游戏 → 交给已有的 CDN 通道再试一次
+            // （回来会覆盖这里的 `None`；失败就永久留 `None`）
+            if failed
+                && steamicon::appid(&command).is_some()
+                && !self.steam_pending.contains(&command)
+            {
+                self.steam_pending.insert(command.clone());
+                let tx = self.steam_tx.clone();
+                std::thread::spawn(move || {
+                    let icon = steamicon::fetch(&command);
+                    let _ = tx.send((command, icon));
+                });
+            }
         }
+        // favicon：后台线程抓完就从 channel 收回来（拉不回来的不放进来，行上继续显示地球）
+        while let Ok((host, icon)) = self.favicon_rx.try_recv() {
+            self.favicon_pending.remove(&host);
+            if let Some(icon) = icon {
+                self.favicons.insert(host, icon);
+                got = true;
+            }
+        }
+        // Steam：后台拉的 CDN 封面回来了就替换掉「没有图标」的占位
+        while let Ok((command, icon)) = self.steam_rx.try_recv() {
+            self.steam_pending.remove(&command);
+            if let Some(icon) = icon {
+                self.icons.insert(command, Some(icon));
+                got = true;
+            }
+        }
+        got
+    }
+
+    /// 轮询循环的自愈：`start_poll` 起的那条退出后，只要还有一次重绘就重起一条。
+    ///
+    /// 节流 1 秒 —— 万一它是「起来就秒退」（窗口还处在重建中的那种状态），
+    /// 不要每帧 spawn 一条新循环。
+    fn ensure_poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .poll_alive
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let ready = self
+            .poll_started_at
+            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1));
+        if !ready {
+            return;
+        }
+        self.poll_started_at = Some(std::time::Instant::now());
+        let alive = self.poll_alive.clone();
+        Self::start_poll(alive, window, cx);
     }
 
     fn handle_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -2933,8 +3002,15 @@ fn render_card_row(
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // 轮询循环自愈：它死了以后图标 / 光标闪烁 / 状态回落全停，但面板看上去还在
+        // （2026-11-23 开机后实测）。先确保「能收后台结果」这条路通着。
+        self.ensure_poll(window, cx);
+
         // 后台查询结果（provider 在工作线程里跑，走 mpsc）
         self.app.drain_events();
+        // 图标 / favicon / Steam 封面也顺手收一次：循环挂了也照样能补图，
+        // 而且这里不 notify（画面本来就在重绘）。
+        let _ = self.collect_background();
 
         // 选中项跟手滚动（键盘 ↑↓ / 鼠标点击都走这里）
         let selected = self.app.list_state.selected();
