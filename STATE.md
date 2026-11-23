@@ -1,6 +1,6 @@
 # tupa-launcher 状态
 
-updated: 2026-11-20 · code: `529874d`（图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `@set` / `:blog` 的同类裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
+updated: 2026-11-23 · code: `159d72d`（轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `@set` / `:blog` 的同类裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
 
 > 判断本文件是否过期：比较 `code` 与 `git log -1 --format=%h -- src Cargo.toml`。
 > 只改文档的提交不算过期。
@@ -12,6 +12,29 @@ updated: 2026-11-20 · code: `529874d`（图标提取改 3 线程池 · Steam �
 > **每次会话收尾只需要改这一个文件的两节**（阶段 / 未完成），并更新首行。
 
 ## 阶段
+
+- **轮询循环死了 → 面板「看着还在、什么都不更新」（2026-11-23 修好）**：开机由
+  `Startup\tupa-gui.lnk` 经 explorer 拉起的那次，输入 `code` 后列表不跟、图标全停在 chip，
+  重启进程才好。取证：窗口 `Zed::Window` 可见、`cloaked=0`、39 条线程都在、主线程 17s CPU，
+  但**连拍 4 张截图 md5 完全相同**、光标定住、3 秒 CPU 只涨 0.14s；而
+  `tupa-launcher.exe --query code` 返回的 47 条与截图逐行一致 —— **数据是对的，
+  错的是没有一帧被驱动**。另有一条线程停在 `WrLpcReply`（等 SHELL 的跨进程回复），
+  与图标提取慢有关、**不是**本次主因。
+  根因：`Panel::new` 里 `cx.spawn_in` 那条轮询循环从 `Err(_) => break` 退出
+  （`this.update` 失败 = 窗口 / view 的弱引用失效，开机时 DPI 变化重建窗口就会碰到），
+  而它是查询 drain / 图标回填 / 光标闪烁 / 状态回落 / 节能检测的**唯一驱动**。
+  改法：抽 `Panel::start_poll` + `poll_alive` 标志，`render` 里 `ensure_poll` 发现它
+  false 就重起（节流 1 秒）；后台收取抽 `collect_background`，`render` 里也收一次。
+  验收开关 `TUPA_POLL_SELFTEST=1`（让第一条循环主动退出）：实测注入后 hide/show 一次
+  → 日志出现第二条 `poll: start`、光标恢复闪烁（连拍 md5 交替变化）。
+  **注意：它死了以后没有任何东西会触发重绘**，所以自愈要等「下一次重绘」才生效 ——
+  验证时必须做一次显隐（热键 / 打字 / Esc 关掉再开），干等等不来自愈。
+
+- **列表模式按退格 / Delete 先回输入框（2026-11-20）**：列表模式的按键白名单只放行
+  导航 / 执行键，其余一律 `return` 吞掉。字符键有 `replace_text_in_range` 里的
+  `leave_list_mode()` 兜底，退格不产生字符、走不到那条路 → 在列表里连按几下 backspace
+  完全没反应（用户 2026-11-20 反馈「看着像面板卡住」）。现在 `Backspace` / `Delete`
+  在 `handle_key` 的列表分支里先 `leave_list_mode()`，再交给 `App::on_key` 的编辑分支。
 
 - **本机 `config.toml` 删掉 How to Fish（2026-11-20 晚，只改本机配置，未动代码）**：
   `[[apps]]` 75 → 74（`steam://rungameid/4001890`）。它是唯一拿不到图标的条目
