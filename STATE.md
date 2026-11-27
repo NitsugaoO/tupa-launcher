@@ -1,6 +1,6 @@
 # tupa-launcher 状态
 
-updated: 2026-11-23 · code: `159d72d`（轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `@set` / `:blog` 的同类裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
+updated: 2026-11-27 · code: `159d72d`（本机配置 IDA Free → IDA Pro，未动代码 · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
 
 > 判断本文件是否过期：比较 `code` 与 `git log -1 --format=%h -- src Cargo.toml`。
 > 只改文档的提交不算过期。
@@ -12,6 +12,15 @@ updated: 2026-11-23 · code: `159d72d`（轮询循环退出后由 render 自愈�
 > **每次会话收尾只需要改这一个文件的两节**（阶段 / 未完成），并更新首行。
 
 ## 阶段
+
+- **本机 `config.toml`：IDA Free → IDA Pro（2026-11-27，只改本机配置，未动代码）**：
+  旧条目 `C:\ProgramData\…\Programs\IDA Free 9.4\IDA Free 9.4.lnk` 已经失效（Free 卸载，开始菜单
+  目录与 `C:\Program Files\IDA Free*` 都没了）。改为 `IDA Professional 9.4`：name `IDA Pro 9.4`、
+  command 指向 `…\Start Menu\Programs\IDA Professional 9.4\IDA Professional 9.4.lnk`，keywords 不变。
+  备份 `config.toml.bak-20261127-113334`。实测 `--check` **74 项全通**（条数不变）、
+  `--icons` → `✓ C:\Program Files\IDA Professional 9.4\ida.exe`、`--query "@app ida"` 第 1 条命中、
+  面板截图确认图标是真 IDA 头像。**面板常驻，改完必须重启 tupa-gui 才重读**（本次已用
+  `taskkill` + `Start-Process` 重启；托盘 `TupaGuiTray` 那条 `PostMessage` 路径这次没探到）。
 
 - **轮询循环死了 → 面板「看着还在、什么都不更新」（2026-11-23 修好）**：开机由
   `Startup\tupa-gui.lnk` 经 explorer 拉起的那次，输入 `code` 后列表不跟、图标全停在 chip，
@@ -633,10 +642,11 @@ updated: 2026-11-23 · code: `159d72d`（轮询循环退出后由 render 自愈�
 
 ## 未完成
 
-- **`@set` / `:blog` 起停仍会闪 cmd 窗口**：同一 bug 类。`actions.rs:320/327`（powershell /
-  cmd 跑脚本）与 `serve.rs:122/179/200`（`netstat` / `tasklist` / `taskkill`）都是裸
-  `Command::new`，没 `hide_window`。修法：各补 `hide_window(&mut cmd)`（照 `util.rs` 那份）。
-  确认有效：打开 `@set`、`:blog` 起停各一次，用 EnumWindows 采样可见
+- **`:blog` 起停 / 进程探测仍会闪 cmd 窗口**：同一 bug 类，**2026-11-27 核对后只剩两处**
+  （`actions.rs::run_script` :337 与 `serve.rs::kill_pid` :202 早已补上 `hide_window`）：
+  `serve.rs::listen_pids`（`netstat`，:122）与 `serve.rs::process_name`（`tasklist`，:179）
+  仍是裸 `Command::new`。修法：各补 `crate::util::hide_window(&mut cmd)`。
+  确认有效：`:blog` 起停 / 打开 `@set` 各一次，用 EnumWindows 采样可见
   `ConsoleWindowClass` / `CASCADIA_HOSTING_WINDOW_CLASS` 窗口应为 0。
 - **窗口宽度记忆**：面板宽度固定按主屏 62%（高度随内容），拖边改过的宽度还没写回
   `gui.json`（`config.toml` 手写带注释，不能程序回写）。

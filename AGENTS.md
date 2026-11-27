@@ -121,8 +121,10 @@ cargo clippy --release --features gui    # 零警告；必须带 feature，否�
   **没有可继承的控制台** —— 裸 `Command::new("x").output()` 会给它新建一个
   **可见** conhost 窗口再销毁，用户看到的就是「闪一下 cmd」。`.output()` 只重定向管道，
   **不抑制窗口**。已修 `everything::find_es`（没带 hide 的 `where.exe` 被 build() 探两次
-  → 闪两下）；**仍待修**：`actions.rs` 两处（`@set` 脚本）、`serve.rs` 三处
-  （`netstat` / `tasklist` / `taskkill`）。排查手段：12ms 采样 `EnumWindows` 里
+  → 闪两下）、`actions.rs::run_script`（`@set` 脚本，powershell / cmd 两个分支）、
+  `serve.rs::kill_pid`（`taskkill`）；**仍待修**：`serve.rs` 两处 —— `listen_pids` 的 `netstat`
+  与 `process_name` 的 `tasklist`（2026-11-27 核对：原先写的 `actions.rs` 两处已不缺）。
+  排查手段：12ms 采样 `EnumWindows` 里
   `ConsoleWindowClass` / `PseudoConsoleWindow` / `CASCADIA_HOSTING_WINDOW_CLASS` 的
   `IsWindowVisible` 窗口，改前/改后对比个数。
 - **停用启动项要把它移出启动文件夹，别改扩展名**（2026-11-18 坑）：Explorer 枚举
