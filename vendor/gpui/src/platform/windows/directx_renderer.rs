@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     mem::ManuallyDrop,
     sync::{Arc, OnceLock},
 };
@@ -6,14 +7,25 @@ use std::{
 use ::util::ResultExt;
 use anyhow::{Context, Result};
 use windows::{
+    System::{DispatcherQueue, DispatcherQueueController},
+    UI::Composition::{
+        CompositionClip, CompositionGeometricClip, CompositionRoundedRectangleGeometry,
+        CompositionStretch, Compositor, ContainerVisual, Desktop::DesktopWindowTarget,
+        SpriteVisual, Visual,
+    },
     Win32::{
         Foundation::HWND,
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
-            DirectComposition::*,
             DirectWrite::*,
+            Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute},
             Dxgi::{Common::*, *},
+        },
+        System::WinRT::{
+            Composition::{ICompositorDesktopInterop, ICompositorInterop},
+            CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
+            DispatcherQueueOptions,
         },
     },
     core::Interface,
@@ -44,6 +56,8 @@ pub(crate) struct DirectXRenderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    backdrop: bool,
+    corner_radius_px: Option<f32>,
     font_info: &'static FontInfo,
 }
 
@@ -54,7 +68,6 @@ pub(crate) struct DirectXRendererDevices {
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
-    dxgi_device: Option<IDXGIDevice>,
 }
 
 struct DirectXResources {
@@ -91,15 +104,23 @@ struct DirectXGlobalElements {
 }
 
 struct DirectComposition {
-    comp_device: IDCompositionDevice,
-    comp_target: IDCompositionTarget,
-    comp_visual: IDCompositionVisual,
+    hwnd: HWND,
+    compositor: Compositor,
+    target: DesktopWindowTarget,
+    root: ContainerVisual,
+    backdrop_visual: SpriteVisual,
+    content_visual: SpriteVisual,
+    clip_geometry: CompositionRoundedRectangleGeometry,
+    clip: CompositionGeometricClip,
+    width: u32,
+    height: u32,
+    corner_radius: Option<f32>,
 }
 
 impl DirectXRendererDevices {
     pub(crate) fn new(
         directx_devices: &DirectXDevices,
-        disable_direct_composition: bool,
+        _disable_direct_composition: bool,
     ) -> Result<ManuallyDrop<Self>> {
         let DirectXDevices {
             adapter,
@@ -107,18 +128,12 @@ impl DirectXRendererDevices {
             device,
             device_context,
         } = directx_devices;
-        let dxgi_device = if disable_direct_composition {
-            None
-        } else {
-            Some(device.cast().context("Creating DXGI device")?)
-        };
 
         Ok(ManuallyDrop::new(Self {
             adapter: adapter.clone(),
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
-            dxgi_device,
         }))
     }
 }
@@ -147,8 +162,8 @@ impl DirectXRenderer {
         let direct_composition = if disable_direct_composition {
             None
         } else {
-            let composition = DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), hwnd)
-                .context("Creating DirectComposition")?;
+            let composition = DirectComposition::new(hwnd)
+                .context("Creating WinRT DirectComposition")?;
             composition
                 .set_swap_chain(&resources.swap_chain)
                 .context("Setting swap chain for DirectComposition")?;
@@ -163,8 +178,26 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
+            backdrop: false,
+            corner_radius_px: None,
             font_info: Self::get_font_info(),
         })
+    }
+
+    pub(crate) fn set_backdrop(&mut self, enabled: bool) -> Result<()> {
+        self.backdrop = enabled;
+        if let Some(comp) = &mut self.direct_composition {
+            comp.set_backdrop(enabled)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_corner_radius(&mut self, radius_px: Option<f32>) -> Result<()> {
+        self.corner_radius_px = radius_px;
+        if let Some(comp) = &mut self.direct_composition {
+            comp.set_corner_radius(radius_px)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
@@ -261,9 +294,11 @@ impl DirectXRenderer {
         let direct_composition = if disable_direct_composition {
             None
         } else {
-            let composition =
-                DirectComposition::new(devices.dxgi_device.as_ref().unwrap(), self.hwnd)?;
+            let mut composition = DirectComposition::new(self.hwnd)?;
             composition.set_swap_chain(&resources.swap_chain)?;
+            composition.set_size(self.resources.width, self.resources.height)?;
+            composition.set_corner_radius(self.corner_radius_px)?;
+            composition.set_backdrop(self.backdrop)?;
             Some(composition)
         };
 
@@ -348,6 +383,9 @@ impl DirectXRenderer {
 
         self.resources
             .recreate_resources(&self.devices, width, height)?;
+        if let Some(comp) = &mut self.direct_composition {
+            comp.set_size(width, height)?;
+        }
         unsafe {
             self.devices
                 .device_context
@@ -787,26 +825,127 @@ impl DirectXRenderPipelines {
     }
 }
 
-impl DirectComposition {
-    pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
-        let comp_device = get_comp_device(dxgi_device)?;
-        let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
-        let comp_visual = unsafe { comp_device.CreateVisual() }?;
+fn ensure_dispatcher_queue() -> Result<()> {
+    thread_local! {
+        static CONTROLLER: RefCell<Option<DispatcherQueueController>> = const { RefCell::new(None) };
+    }
 
-        Ok(Self {
-            comp_device,
-            comp_target,
-            comp_visual,
-        })
+    if DispatcherQueue::GetForCurrentThread().is_ok() {
+        return Ok(());
+    }
+
+    CONTROLLER.with(|cell| {
+        if cell.borrow().is_some() {
+            return Ok(());
+        }
+        let options = DispatcherQueueOptions {
+            dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+            threadType: DQTYPE_THREAD_CURRENT,
+            apartmentType: DQTAT_COM_NONE,
+        };
+        let controller = unsafe { CreateDispatcherQueueController(options)? };
+        *cell.borrow_mut() = Some(controller);
+        Ok(())
+    })
+}
+
+impl DirectComposition {
+    pub fn new(hwnd: HWND) -> Result<Self> {
+        ensure_dispatcher_queue()?;
+        let compositor = Compositor::new()?;
+        let interop: ICompositorDesktopInterop = compositor.cast()?;
+        let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };
+        let root = compositor.CreateContainerVisual()?;
+        let backdrop_visual = compositor.CreateSpriteVisual()?;
+        let backdrop_brush = compositor.CreateHostBackdropBrush()?;
+        backdrop_visual.SetBrush(&backdrop_brush)?;
+        backdrop_visual.SetIsVisible(false)?;
+        let content_visual = compositor.CreateSpriteVisual()?;
+        root.Children()?
+            .InsertAtTop(&backdrop_visual.cast::<Visual>()?)?;
+        root.Children()?
+            .InsertAtTop(&content_visual.cast::<Visual>()?)?;
+        target.SetRoot(&root.cast::<Visual>()?)?;
+        let clip_geometry = compositor.CreateRoundedRectangleGeometry()?;
+        let clip = compositor.CreateGeometricClipWithGeometry(&clip_geometry)?;
+
+        let mut this = Self {
+            hwnd,
+            compositor,
+            target,
+            root,
+            backdrop_visual,
+            content_visual,
+            clip_geometry,
+            clip,
+            width: 1,
+            height: 1,
+            corner_radius: None,
+        };
+        this.update_geometry()?;
+        Ok(this)
     }
 
     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
+        let interop: ICompositorInterop = self.compositor.cast()?;
+        let surface = unsafe { interop.CreateCompositionSurfaceForSwapChain(swap_chain)? };
+        let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        self.content_visual.SetBrush(&brush)?;
+        Ok(())
+    }
+
+    pub fn set_size(&mut self, width: u32, height: u32) -> Result<()> {
+        self.width = width;
+        self.height = height;
+        self.update_geometry()
+    }
+
+    pub fn set_corner_radius(&mut self, radius_px: Option<f32>) -> Result<()> {
+        self.corner_radius = radius_px;
+        self.update_geometry()
+    }
+
+    pub fn set_backdrop(&self, enabled: bool) -> Result<()> {
+        let dwm_enable: i32 = i32::from(enabled);
         unsafe {
-            self.comp_visual.SetContent(swap_chain)?;
-            self.comp_target.SetRoot(&self.comp_visual)?;
-            self.comp_device.Commit()?;
+            DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_HOSTBACKDROPBRUSH,
+                &dwm_enable as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<i32>() as u32,
+            )?;
+        }
+        self.backdrop_visual.SetIsVisible(enabled)?;
+        Ok(())
+    }
+
+    fn update_geometry(&self) -> Result<()> {
+        let size = windows_numerics::Vector2 {
+            X: self.width as f32,
+            Y: self.height as f32,
+        };
+        self.root.SetSize(size)?;
+        self.backdrop_visual.SetSize(size)?;
+        self.content_visual.SetSize(size)?;
+        if let Some(radius) = self.corner_radius.filter(|r| *r > 0.0) {
+            self.clip_geometry.SetSize(size)?;
+            self.clip_geometry
+                .SetCornerRadius(windows_numerics::Vector2 {
+                    X: radius,
+                    Y: radius,
+                })?;
+            self.root.SetClip(&self.clip)?;
+        } else {
+            self.root.SetClip(None::<&CompositionClip>)?;
         }
         Ok(())
+    }
+}
+
+impl Drop for DirectComposition {
+    fn drop(&mut self) {
+        let _ = self.target.Close();
     }
 }
 
@@ -1011,11 +1150,6 @@ impl Drop for DirectXResources {
             ManuallyDrop::drop(&mut self.render_target);
         }
     }
-}
-
-#[inline]
-fn get_comp_device(dxgi_device: &IDXGIDevice) -> Result<IDCompositionDevice> {
-    Ok(unsafe { DCompositionCreateDevice(dxgi_device)? })
 }
 
 fn create_swap_chain_for_composition(
@@ -1242,7 +1376,7 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;
@@ -1282,7 +1416,7 @@ fn create_blend_state_for_path_sprite(device: &ID3D11Device) -> Result<ID3D11Ble
     desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;

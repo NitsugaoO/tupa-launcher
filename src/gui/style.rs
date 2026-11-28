@@ -23,8 +23,8 @@ pub const TOP_RATIO: f32 = 0.12;
 /// 按这个上限反算 —— 只改这里不会让最后一行被窗口底边裁掉。
 pub const MAX_HEIGHT_RATIO: f32 = 0.68;
 
-/// 面板外框的圆角：`[gui] rounded` 开着时**由 DWM 画窗口圆角**，内容这边只留
-/// 一点点（0 会让草绿边框在四角是尖的）。调大了会在 DWM 圆角内侧露出一条弧形缝。
+/// 面板外框的圆角：`[gui] rounded` 开着时与 WinRT `CompositionGeometricClip`
+/// 共用同一半径，亚克力与内容边缘完全贴合。
 pub const WINDOW_RADIUS: f32 = 8.0;
 pub const PADDING: f32 = 12.0;
 /// 超宽行的左右滚动：像素速度、两端停顿、单程的最短时长

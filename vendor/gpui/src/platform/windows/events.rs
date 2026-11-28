@@ -206,6 +206,11 @@ impl WindowsWindowInner {
         if should_resize_renderer {
             lock.renderer.resize(device_size).log_err();
         }
+        if let Some(radius) = lock.corner_radius {
+            lock.renderer
+                .set_corner_radius(Some(radius.0 * scale_factor))
+                .log_err();
+        }
         if let Some(mut callback) = lock.callbacks.resize.take() {
             drop(lock);
             callback(new_logical_size, scale_factor);
@@ -784,6 +789,11 @@ impl WindowsWindowInner {
         let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
         lock.scale_factor = new_scale_factor;
         lock.border_offset.update(handle).log_err();
+        if let Some(radius) = lock.corner_radius {
+            lock.renderer
+                .set_corner_radius(Some(radius.0 * new_scale_factor))
+                .log_err();
+        }
         drop(lock);
 
         let rect = unsafe { &*(lparam.0 as *const RECT) };

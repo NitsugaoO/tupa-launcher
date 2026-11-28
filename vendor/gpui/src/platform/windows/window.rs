@@ -49,6 +49,7 @@ pub struct WindowsWindowState {
     pub hovered: bool,
 
     pub renderer: DirectXRenderer,
+    pub corner_radius: Option<Pixels>,
 
     pub click_state: ClickState,
     pub current_cursor: Option<HCURSOR>,
@@ -118,6 +119,7 @@ impl WindowsWindowState {
         let nc_button_pressed = None;
         let fullscreen = None;
         let initial_placement = None;
+        let corner_radius = None;
 
         Ok(Self {
             origin,
@@ -136,6 +138,7 @@ impl WindowsWindowState {
             system_key_handled,
             hovered,
             renderer,
+            corner_radius,
             click_state,
             current_cursor,
             nc_button_pressed,
@@ -756,23 +759,22 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
-        let hwnd = self.0.hwnd;
+        let blurred = background_appearance == WindowBackgroundAppearance::Blurred;
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .set_backdrop(blurred)
+            .log_err();
+    }
 
-        match background_appearance {
-            WindowBackgroundAppearance::Opaque => {
-                // ACCENT_DISABLED
-                set_window_composition_attribute(hwnd, None, 0);
-            }
-            WindowBackgroundAppearance::Transparent => {
-                // Use ACCENT_ENABLE_TRANSPARENTGRADIENT for transparent background
-                set_window_composition_attribute(hwnd, None, 2);
-            }
-            WindowBackgroundAppearance::Blurred => {
-                // Enable acrylic blur
-                // ACCENT_ENABLE_ACRYLICBLURBEHIND
-                set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
-            }
-        }
+    fn set_corner_radius(&self, radius: Option<Pixels>) {
+        let mut lock = self.0.state.borrow_mut();
+        lock.corner_radius = radius;
+        let scale_factor = lock.scale_factor;
+        lock.renderer
+            .set_corner_radius(radius.map(|r| r.0 * scale_factor))
+            .log_err();
     }
 
     fn minimize(&self) {
@@ -1090,23 +1092,6 @@ struct StyleAndBounds {
     cy: i32,
 }
 
-#[repr(C)]
-struct WINDOWCOMPOSITIONATTRIBDATA {
-    attrib: u32,
-    pv_data: *mut std::ffi::c_void,
-    cb_data: usize,
-}
-
-#[repr(C)]
-struct AccentPolicy {
-    accent_state: u32,
-    accent_flags: u32,
-    gradient_color: u32,
-    animation_id: u32,
-}
-
-type Color = (u8, u8, u8, u8);
-
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct WindowBorderOffset {
     pub(crate) width_offset: i32,
@@ -1314,48 +1299,6 @@ fn retrieve_window_placement(
     let bounds = bounds.to_device_pixels(scale_factor);
     placement.rcNormalPosition = calculate_window_rect(bounds, border_offset);
     Ok(placement)
-}
-
-fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32) {
-    let mut version = unsafe { std::mem::zeroed() };
-    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
-    if !status.is_ok() || version.dwBuildNumber < 17763 {
-        return;
-    }
-
-    unsafe {
-        type SetWindowCompositionAttributeType =
-            unsafe extern "system" fn(HWND, *mut WINDOWCOMPOSITIONATTRIBDATA) -> BOOL;
-        let module_name = PCSTR::from_raw(c"user32.dll".as_ptr() as *const u8);
-        if let Some(user32) = GetModuleHandleA(module_name)
-            .context("Unable to get user32.dll handle")
-            .log_err()
-        {
-            let func_name = PCSTR::from_raw(c"SetWindowCompositionAttribute".as_ptr() as *const u8);
-            let set_window_composition_attribute: SetWindowCompositionAttributeType =
-                std::mem::transmute(GetProcAddress(user32, func_name));
-            let mut color = color.unwrap_or_default();
-            let is_acrylic = state == 4;
-            if is_acrylic && color.3 == 0 {
-                color.3 = 1;
-            }
-            let accent = AccentPolicy {
-                accent_state: state,
-                accent_flags: if is_acrylic { 0 } else { 2 },
-                gradient_color: (color.0 as u32)
-                    | ((color.1 as u32) << 8)
-                    | ((color.2 as u32) << 16)
-                    | ((color.3 as u32) << 24),
-                animation_id: 0,
-            };
-            let mut data = WINDOWCOMPOSITIONATTRIBDATA {
-                attrib: 0x13,
-                pv_data: &accent as *const _ as *mut _,
-                cb_data: std::mem::size_of::<AccentPolicy>(),
-            };
-            let _ = set_window_composition_attribute(hwnd, &mut data as *mut _ as _);
-        }
-    }
 }
 
 #[cfg(test)]

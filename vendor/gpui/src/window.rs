@@ -1791,6 +1791,11 @@ impl Window {
             .set_background_appearance(background_appearance);
     }
 
+    /// Sets the window corner radius for WinRT composition clipping (Windows).
+    pub fn set_corner_radius(&self, radius: Option<Pixels>) {
+        self.platform_window.set_corner_radius(radius);
+    }
+
     /// Mark the window as dirty at the platform level.
     pub fn set_window_edited(&mut self, edited: bool) {
         self.platform_window.set_edited(edited);

@@ -483,6 +483,7 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn is_hovered(&self) -> bool;
     fn set_title(&mut self, title: &str);
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
+    fn set_corner_radius(&self, _radius: Option<Pixels>) {}
     fn minimize(&self);
     fn zoom(&self);
     fn toggle_fullscreen(&self);

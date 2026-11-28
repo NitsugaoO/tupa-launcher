@@ -248,36 +248,35 @@ cargo build --release --features gui     # 产出 tupa-gui.exe + tupa-launcher.e
 实测：微软拼音可正常上屏。**英文/数字输入**走同一条 `WM_CHAR` 路径，如果出现
 "打一个字出两个"，先查 `handle_key` 的 `plain_text` 判断是不是被改坏了。
 
-### 窗口模糊（acrylic）：已经跑通（2026-11-18）
+### 窗口模糊（acrylic）与圆角（2026-11-18 初版 → 2026-11-27 WinRT 重构）
 
-`[gui] acrylic = true` + `[gui] opacity ≈ 0.7~0.85` → 面板背后是**实时的**模糊桌面
-（真 Acrylic，能采到别的窗口，不只是壁纸）。实测：棋盘格铺底，面板上只剩一片模糊的明暗渐变。
+`[gui] acrylic = true` + `[gui] opacity ≈ 0.6~0.85` → 面板背后是**实时的**模糊桌面
+（能采到别的窗口，不只是壁纸），且四个圆角（8px，`style::WINDOW_RADIUS`）干净无黑边、
+**零亚克力溢出**。
 
-实现只有两处，**没有 fork GPUI、没有 Win2D、没有自写 blur**：
+当前实现（`vendor/gpui` WinRT 合成层 + alpha 混合修正）：
 
-1. `src/gui/mod.rs::run` —— acrylic 开着时把 `window_background` 设成
-   `WindowBackgroundAppearance::Blurred`。
-2. `src/gui/acrylic.rs` —— 窗口创建后再补一次
-   `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND, gradient alpha = 1)`。
-   **alpha 必须是 1**：GPUI 0.2.2 自己传的是 `(0,0,0,0)`，alpha = 0 在 DComp 窗口上会
-   变成整窗黑玻璃；上游 0.3.8 也补了同一条 `if is_acrylic && color.3 == 0 { color.3 = 1 }`。
-   所以我们不改 gpui 源码，调完覆盖它即可。
+1. **D3D11 alpha 混合修正**（`vendor/gpui/src/platform/windows/directx_renderer.rs`）：
+   `create_blend_state` 与 `create_blend_state_for_path_sprite` 的 `DestBlendAlpha`
+   从 `D3D11_BLEND_ONE` 改为 `D3D11_BLEND_INV_SRC_ALPHA` —— 原来的 `ONE` 会把圆角边框
+   内缘抗锯齿像素的 alpha 叠过头（`src_a + dst_a -> 1.0`），让 DWM 不再混合背景而出现一圈暗黑线。
+2. **WinRT `Compositor` 视觉树 + 几何圆角裁剪**（`vendor/gpui/src/platform/windows/directx_renderer.rs` / `window.rs`）：
+   用 WinRT `Compositor`（`ICompositorDesktopInterop::CreateDesktopWindowTarget`）替换
+   Win32 `DirectComposition`：根 `ContainerVisual` 挂
+   `CompositionGeometricClip(CompositionRoundedRectangleGeometry)`，底层放
+   `HostBackdropBrush` `SpriteVisual`（配合 `DWMWA_USE_HOSTBACKDROPBRUSH`），上层放
+   DXGI SwapChain `SurfaceVisual`。`resize` 与 `WM_DPICHANGED` 时同步更新视觉树尺寸与物理像素圆角半径。
+3. **`src/gui/frame.rs` & `acrylic.rs`**：
+   - `frame::apply` 显式设 `DWMWCP_DONOTROUND`（关掉 DWM 系统圆角与系统 1px 浅灰描边），
+     再调用 `window.set_corner_radius(rounded.then_some(px(style::WINDOW_RADIUS)))`。
+   - `acrylic::enable` / `disable` 改调 `window.set_background_appearance(Blurred / Transparent)`
+     切换底层 `HostBackdropBrush`，不再调 `SetWindowCompositionAttribute`。
 
-#### 圆角与窗口形状（2026-11-18 结案）
+#### 旧方案留档（2026-11-18 SWCA 方案，已替换）
 
-**最终状态**：圆角由内容自己画（8px，`style::WINDOW_RADIUS`），窗口尺寸 = 内容尺寸
-（`vendor/gpui` 把 `get_client_area_insets` 改成 0）。
-
-**残留问题（已知，接受）**：圆角外侧剩一点点**方形亚克力**。原因不是参数没调对：
-
-> `SetWindowCompositionAttribute`（亚克力）是 DWM 按**整个窗口矩形**铺的，
-> 而 Win11 的系统圆角只裁**内容**。两者是两套机制，没有 API 让 accent 跟着圆角走。
-
-WinUI 应用能做到圆角 Acrylic，是因为它们用 WinRT compositor 自己的 visual clip，
-不走 accent。想在 tupa 上彻底干净，只能改成应用层模糊：面板呼出前截一帧 →
-高斯模糊 → `window.paint_image()` 当底图（代价是静态帧，背后放视频会看出冻结）。
-
-**已经试完、别再试的（2026-11-18 全部实测）**：
+早先曾用 `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND, alpha = 1)`
+在不改渲染器树的前提下跑通亚克力，但 SWCA 按整个窗口矩形铺底、DWM 系统圆角只裁内容，
+圆角外侧会溢出方形亚克力。以下当年实测无效的 Win32 方案仍**别再试**：
 
 | 做法 | 结果 |
 |---|---|
@@ -289,20 +288,8 @@ WinUI 应用能做到圆角 Acrylic，是因为它们用 WinRT compositor 自己
 | `DWMWA_VISIBLE_FRAME_BORDER_THICKNESS = 0` | 返回成功，无变化 |
 | 运行时子类化 `WM_NCCALCSIZE` 返回 0 | `WindowBorderOffset` 与客户区失配 → 窗口每轮 resize 再大一圈（966 → 1551） |
 | `insets = 7`（上游默认） | 客户区比窗口小一圈，那圈只有亚克力没有面板底色 → 「面板外多一圈」 |
-| `insets = 2` + 内容圆角 6px | 贴合了，但窗口 frame 那 2px 仍露一条浅色带 |
-| `insets = 0` + 内容圆角 8px（**现在**） | 溢出只剩圆角外那一点点，是目前最小的 |
 
-**最重要的一个坑**：`src/gui/mod.rs` 的 `make_overlay_window()` 里原来调了 `tune_dwm()`，
-它显式设了 `DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_DONOTROUND`。这一行会让 DWM
-**彻底不管这个窗口的圆角**，于是圆角只裁内容、亚克力按矩形溢出 —— 而且它盖掉了之后
-所有 DWM 侧的调整（corner preference / region / insets 全都白试）。已删除。
-排查这类问题，**第一步先查窗口上有没有残留的 `DONOTROUND`**。
-
-**insets 与圆角半径是绑定的**（以后要动就一起动）：
-
-- `insets = 0`：内容铺满窗口，圆角完全由内容画（现在这个）；
-- `insets > 0`：DWM 会认这个窗口有边框，但客户区外那圈只有亚克力没有面板底色，
-  会露出浅色带 —— insets 越小越不明显。
+`vendor/gpui` 的 `get_client_area_insets` 仍保持返回 `0`（客户区铺满窗口）。
 
 #### 之前为什么判成「做不到」（教训）
 
@@ -351,25 +338,17 @@ cargo run --release --example acrylic_probe -- sb2       # Win11 系统材质：
 - **Zed / 上游 GPUI**（`crates/gpui_windows/src/window.rs`）：`Blurred` →
   `SetWindowCompositionAttribute(4)` + `color.3 = 1` 的修正；`MicaBackdrop` /
   `MicaAltBackdrop` → `DWMWA_SYSTEMBACKDROP_TYPE` 2/4。真实现只在 macOS（`NSVisualEffectView`）。
-  上游没有 backdrop 采样（`longbridge/gpui-kit` issue #3598：「DirectX: outside-only drop
-  shadows, no backdrop sampling yet」），Windows 上也没有别的机制。
 - **ELYTerminal**：没有 fork renderer，用 `gpui-pre 0.3.8` + 自写 `src/blur/`。
-  Windows 侧就是 GPUI 的 acrylic / Mica，外加 Win10 的「移动时 acrylic 变清晰、窗口跟不上
-  鼠标」的 wndproc 补丁。**节能模式关闭后它确实有真模糊**（本机实测），这就是我们照抄的路径。
-  Linux 侧是给合成器发 blur 请求，macOS 侧是 `NSVisualEffectView`。
+  Windows 侧是 SWCA acrylic / Mica，外加 Win10 拖拽补丁。
 - **`dux-web/gpui`（bezel-gpui）**：有 `BackdropBlur` 场景原语，但只有 Metal / wgpu 后端，
   DirectX 没实现 backdrop 采样。
-
-#### 后备方案（万一 SWCA 哪天被系统彻底干掉）
-
-fork `vendor/gpui`，把 `directx_renderer.rs` 的 `DirectComposition` 换成 WinRT 树：
-`CreateDispatcherQueueController` → `Compositor` →
-`ICompositorDesktopInterop::CreateDesktopWindowTarget(hwnd, true)`（IID
-`29e691fa-4567-4dca-b319-d0f207eb6807`）→ swapchain 走
-`ICompositorInterop::CreateCompositionSurfaceForSwapChain` → surface brush → root visual，
-再在最底层加一个 `CreateHostBackdropBrush()` 的 `SpriteVisual`（+ `DWMWA_USE_HOSTBACKDROPBRUSH`）。
-**host backdrop 自带模糊，不需要 Win2D 的 `GaussianBlurEffect`**，整体约 150 行。
-注意：一个 HWND 只能有一个 DComp target，WinRT target 与 Win32 target 不能并存。
+- **tupa 的 `vendor/gpui`（2026-11-27 已启用上述 WinRT 方案）**：在 `directx_renderer.rs`
+  中用 `DispatcherQueue` + `Compositor` + `ICompositorDesktopInterop::CreateDesktopWindowTarget`
+  + `ICompositorInterop::CreateCompositionSurfaceForSwapChain` 接管视觉树，底层放
+  `CreateHostBackdropBrush()`（配合 `DWMWA_USE_HOSTBACKDROPBRUSH`），根容器挂
+  `CompositionGeometricClip(CompositionRoundedRectangleGeometry)` 统一裁剪模糊与内容，
+  彻底解决 SWCA 的圆角方形溢出问题。注意一个 HWND 只能有一个 DComp target，
+  `Drop` 里需调 `target.Close()`，否则 `handle_device_lost` 重建会失败。
 
 ### 图标：位图 / Nerd Font 字形 / chip（2026-11-18）
 

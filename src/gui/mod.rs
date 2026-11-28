@@ -62,8 +62,7 @@ pub fn run(cfg: Config, theme: Theme) -> Result<()> {
 
     let opacity = cfg.gui.opacity.clamp(0.3, 1.0);
     let animations = cfg.gui.animations;
-    // 亚克力：GPUI 只负责把窗口设成 `Blurred`，alpha = 1 的修正由
-    // `acrylic::enable` 在我们自己手里补（见 `src/gui/acrylic.rs`）。
+    // 亚克力：GPUI 的 `Blurred` 走 WinRT `HostBackdropBrush`（见 `src/gui/acrylic.rs`）
     let acrylic_on = cfg.gui.acrylic;
     let always_on_top = cfg.gui.always_on_top;
     let rounded = cfg.gui.rounded;
@@ -124,11 +123,8 @@ pub fn run(cfg: Config, theme: Theme) -> Result<()> {
                 is_resizable: true,
                 is_minimizable: true,
                 focus: true,
-                // 只用 Transparent（纯 alpha）/ Blurred（亚克力）。`Blurred` 走的是
-                // `SetWindowCompositionAttribute(ACCENT_ENABLE_ACRYLICBLURBEHIND)`，DWM 画的
-                // 是真模糊；但 GPUI 0.2.2 传的 gradient alpha = 0，会变成黑玻璃，
-                // 所以开亚克力时再补一次 `acrylic::enable`（alpha = 1）。
-                window_background: if acrylic_on {
+                // 只用 Transparent（纯 alpha）/ Blurred（WinRT HostBackdrop 亚克力）。
+                window_background: if acrylic_on && acrylic::transparency_available() {
                     WindowBackgroundAppearance::Blurred
                 } else if opacity < 1.0 {
                     WindowBackgroundAppearance::Transparent
@@ -3080,12 +3076,15 @@ impl Render for Panel {
             if let Err(error) = frame::apply(window, self.always_on_top, self.rounded) {
                 crate::tray::log(&format!("[tupa-gui] 窗口外观设置失败：{error:#}"));
             }
-            // 必须在 `frame::apply`（里面有 `SWP_FRAMECHANGED`）**之后**：
-            // 先设的话会被 frame change 重置回 gpui 的 alpha = 0（黑玻璃）。
-            if self.acrylic_on
-                && let Err(error) = acrylic::enable(window)
-            {
-                crate::tray::log(&format!("[tupa-gui] 亚克力没挂上：{error:#}"));
+            if self.acrylic_on {
+                let result = if self.opaque_fallback {
+                    acrylic::disable(window)
+                } else {
+                    acrylic::enable(window)
+                };
+                if let Err(error) = result {
+                    crate::tray::log(&format!("[tupa-gui] 亚克力没挂上：{error:#}"));
+                }
             }
         }
 
@@ -3131,9 +3130,7 @@ impl Render for Panel {
             } else {
                 style::with_alpha(p.background, self.opacity)
             })
-            // `rounded` 时圆角交给 DWM（窗口级），内容自己不再画一圈：
-            // 内容在客户区里（比窗口小一圈 insets），再画 12px 圆角会在
-            // DWM 圆角与内容圆角之间露出一条弧形亚克力缝。
+            // `rounded` 时 WinRT CompositionGeometricClip 与内容圆角共用同一半径
             .rounded(px(if self.rounded { style::WINDOW_RADIUS } else { 0.0 }))
             .border(px(style::BORDER))
             .border_color(p.accent)

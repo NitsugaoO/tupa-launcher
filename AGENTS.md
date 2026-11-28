@@ -159,38 +159,25 @@ cargo clippy --release --features gui    # 零警告；必须带 feature，否�
      排查"进程莫名消失"先看这个文件。
   6. **托盘图标**是运行时用 GDI 画的（`gui::icon::draw`，背景色方块 + 草绿 ❯），不依赖
      `.ico` 资源、也没有 `build.rs`；`HICON` 是裸指针，跨线程只能传 `isize`。
-  7. **亚克力是能用的，别再以为做不到**（2026-11-18 实测跑通，`[gui] acrylic = true`）：
-     - 做法：`window_background = Blurred` → GPUI 调 `SetWindowCompositionAttribute`，
-       但 **0.2.2 传的 gradient alpha = 0 会变黑玻璃**；`src/gui/acrylic.rs` 在窗口创建后
-       再补一次同参数、**alpha = 1** 的调用（照上游 `if is_acrylic && color.3 == 0 { color.3 = 1 }`）。
-       **不用 fork GPUI**，也不用 Win2D 的 `GaussianBlurEffect`。
-     - **排查顺序（上次就是栽在这里，浪费了一整轮）**：先看**节能模式**
-       （`GetSystemPowerStatus().SystemStatusFlag`，1 = 省电开着）和
-       「设置 → 个性化 → 颜色 → 透明效果」。两者任一为真时 DWM 会把 Acrylic/Mica
-       **降级成不透明纯色**（黑玻璃 / 纯灰块），此时所有材质 API 都「调用成功但没效果」。
-     - 判据不要靠壁纸：用**棋盘格**铺底再截图（`copyfromscreen`，`PrintWindow` 抓不到
-       DComp 合成结果）。探针在 `examples/acrylic_probe.rs`（`backdrop` / `host` /
-       `sb2..sb4`），细节与结论见 `docs/06-handover.md` §6「窗口模糊」。
-     - **窗口形状 / 圆角（2026-11-18 结案）**：`vendor/gpui` 把
-       `events.rs::get_client_area_insets` 改成 0（客户区铺满窗口，内容能盖到窗口边缘），
-       `[gui] rounded` 控制外框圆角（8px）。
-       **残留**：圆角外侧会剩一点点方形亚克力 —— 这是 DWM 的机制
-       （`SetWindowCompositionAttribute` 按整个窗口矩形铺，系统圆角只裁内容），
-       不是参数问题。要彻底干净只能走应用层（呼出前截一帧 + 模糊 + `paint_image`）。
-     - **排查这类问题先看有没有残留的 `DWMWCP_DONOTROUND`**：`src/gui/mod.rs` 原来在
-       `make_overlay_window` 里调 `tune_dwm()` 设了它，DWM 就彻底不管这个窗口的圆角，
-       而且之后所有 DWM 侧调整（corner preference / region / insets）都会被它盖掉 ——
-       这次绕了几小时就是被这一行藏住。已删。
-     - **别再试的**（全部实测无效或更差）：`SetWindowRgn`（带
-       `WS_EX_NOREDIRECTIONBITMAP` 时 DWM 静默忽略；去掉那个 flag 标题栏会冒出来）、
-       `DwmExtendFrameIntoClientArea(-1)`、`DWMWA_NCRENDERING_POLICY`、
-       `DWMWA_BORDER_COLOR = COLOR_NONE`、`DWMWA_VISIBLE_FRAME_BORDER_THICKNESS = 0`、
-       运行时子类化 `WM_NCCALCSIZE`（`WindowBorderOffset` 失配，窗口 resize 会越来越大，
-       966 → 1551）。
-     - 独立结论（仍然成立，别再试）：`CreateHostBackdropBrush` 在 Win32 上依赖
-       `DWMWA_USE_HOSTBACKDROPBRUSH` 且自带模糊，可作为**后备方案**（要换 WinRT 合成树）；
-       `CreateBackdropBrush` 只「透」不糊；`DWMWA_SYSTEMBACKDROP_TYPE` 在 DComp 窗口上
-       只有纯色。Zed 上游 / ELYTerminal 的 Windows 实现就是 SWCA acrylic，没有别的魔法。
+  7. **亚克力与圆角裁剪（2026-11-27 改用 WinRT Compositor）**：
+     - 做法：`vendor/gpui` 的 `DirectComposition` 已升级为 WinRT `Compositor` 视觉树
+       （`CreateDesktopWindowTarget` + 挂 `CompositionGeometricClip(RoundedRectangleGeometry)`
+       的根容器 + 底层 `CreateHostBackdropBrush` + 上层 SwapChain `SurfaceVisual`），
+       同时修正 `create_blend_state` / `create_blend_state_for_path_sprite` 的
+       `DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA`（原 `ONE` 会让圆角边框内缘抗锯齿发黑）。
+     - `frame::apply` 显式设 `DWMWCP_DONOTROUND`（关掉 DWM 系统圆角及灰框），再调
+       `window.set_corner_radius(rounded.then_some(px(style::WINDOW_RADIUS)))`；
+       `acrylic::enable/disable` 调 `window.set_background_appearance(Blurred / Transparent)`
+       开关 `DWMWA_USE_HOSTBACKDROPBRUSH` 与 `backdrop_visual`。
+     - **排查顺序**：先看**节能模式**（`SystemStatusFlag == 1` / `EnergySaverState == 1`）和
+       「设置 → 个性化 → 颜色 → 透明效果」。任一关闭时 DWM 会把 HostBackdrop 降级成
+       不透明纯色，面板自动切为不透明主题色。
+     - 判据不要靠壁纸：用**棋盘格**铺底再 `CopyFromScreen` 截图（`PrintWindow` 抓不到
+       WinRT 合成层）。探针在 `examples/acrylic_probe.rs`（`host` 模式即此机制）。
+     - `vendor/gpui` 的 `get_client_area_insets` 仍返回 0（客户区铺满窗口）。
+     - **别再试的**（全部实测无效或更差）：`SetWindowRgn`、`DwmExtendFrameIntoClientArea(-1)`、
+       `DWMWA_NCRENDERING_POLICY`、`DWMWA_BORDER_COLOR`、`DWMWA_VISIBLE_FRAME_BORDER_THICKNESS`、
+       运行时子类化 `WM_NCCALCSIZE`。
   8. **动画一律 vsync 驱动，别用定时器 notify**（2026-11-17）：定时器（8ms / 16ms）和屏幕
      刷新是两个独立节拍，互相挤 → 用户感受就是"卡卡的"。做法是在 `render` 末尾按需
      `window.on_next_frame(...)`，回调里 `animate()` + `cx.notify()`，链条自然停在动画结束那帧。
@@ -362,8 +349,8 @@ cargo clippy --release --features gui    # 零警告；必须带 feature，否�
   正确判据三条：`EnableTransparency != 0`、`SYSTEM_POWER_STATUS::SystemStatusFlag != 1`
   （节电）、`HKLM\SYSTEM\CurrentControlSet\Control\Power\EnergySaverState != 1`
   （和 `energy_saver_get_combined.ps1` 同源；实测关着时是 `2`）。
-  不可用时画不透明主题色（`#272e33`），并且**要重新下发 accent policy**
-  （`acrylic::disable` / `enable`），只改底色 DWM 那边还挂着旧的、切回来仍是黑底。
+  不可用时画不透明主题色（`#272e33`），并且**要同步开关 backdrop**
+  （`acrylic::disable` / `enable`），否则降级后的纯色黑底会留在底层。
 - **行的鼠标交互只在两个地方写**（2026-11-19）：`row_click_handler`（左键：单击选中 /
   双击 = 回车）与 `row_right_click_handler`（右键：选中该行 + 弹菜单）。卡片行（`render_card_row`）
   和密度行（`render_row`）**共用这一对**，别在两边各写一份。
