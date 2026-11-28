@@ -1,6 +1,6 @@
 # tupa-launcher 状态
 
-updated: 2026-11-27 · code: `159d72d`（本机配置 IDA Free → IDA Pro，未动代码 · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
+updated: 2026-11-28 · code: `a89ff98`（WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
 
 > 判断本文件是否过期：比较 `code` 与 `git log -1 --format=%h -- src Cargo.toml`。
 > 只改文档的提交不算过期。
@@ -12,6 +12,25 @@ updated: 2026-11-27 · code: `159d72d`（本机配置 IDA Free → IDA Pro，未
 > **每次会话收尾只需要改这一个文件的两节**（阶段 / 未完成），并更新首行。
 
 ## 阶段
+
+- **亚克力圆角零溢出 + 边框圆润抗锯齿（2026-11-28，WinRT 重构）**：
+  原 `SetWindowCompositionAttribute`（SWCA）亚克力按窗口矩形铺底且不跟随圆角裁剪，
+  同时 `vendor/gpui` 的 D3D11 `DestBlendAlpha = D3D11_BLEND_ONE` 会把半透明背景上
+  1px 边框内缘抗锯齿像素的 alpha 叠过头（`src_a + dst_a -> 1.0`），导致圆角绿框
+  内侧发黑、过渡生硬。
+  改法：
+  1. `vendor/gpui/src/platform/windows/directx_renderer.rs`：`create_blend_state` 与
+     `create_blend_state_for_path_sprite` 的 `DestBlendAlpha` 改为 `D3D11_BLEND_INV_SRC_ALPHA`。
+  2. `vendor/gpui` 用 WinRT `Compositor`（`CreateDesktopWindowTarget` + 挂
+     `CompositionGeometricClip(CompositionRoundedRectangleGeometry)` 的根容器 +
+     底层 `HostBackdropBrush` `SpriteVisual` + 上层 SwapChain `SurfaceVisual`）替换
+     Win32 `DirectComposition`；`resize` 与 `WM_DPICHANGED` 同步更新视觉树尺寸和
+     物理像素圆角半径（保持 `WINDOW_RADIUS = 8.0`）。
+  3. `src/gui/frame.rs` 显式设 `DWMWCP_DONOTROUND` 关掉 DWM 系统圆角与浅灰描边，
+     通过 `window.set_corner_radius` 设置 WinRT 圆角；`src/gui/acrylic.rs` 改调
+     `window.set_background_appearance(Blurred / Transparent)` 开关 `HostBackdropBrush`。
+  实测：棋盘格/白底截屏及展开面板截屏确认实时模糊正常、四角零亚克力溢出、边框圆润无黑边；
+  默认及 `--features gui` 下 clippy 零警告、全量单测全绿，`tupa-gui.exe` 已重编译并重启。
 
 - **本机 `config.toml`：IDA Free → IDA Pro（2026-11-27，只改本机配置，未动代码）**：
   旧条目 `C:\ProgramData\…\Programs\IDA Free 9.4\IDA Free 9.4.lnk` 已经失效（Free 卸载，开始菜单
