@@ -664,15 +664,9 @@ updated: 2026-11-28 · code: `a89ff98`（WinRT 合成层裁剪圆角亚克力 + 
 - **`:blog` 起停 / 进程探测仍会闪 cmd 窗口**：同一 bug 类，**2026-11-27 核对后只剩两处**
   （`actions.rs::run_script` :337 与 `serve.rs::kill_pid` :202 早已补上 `hide_window`）：
   `serve.rs::listen_pids`（`netstat`，:122）与 `serve.rs::process_name`（`tasklist`，:179）
-  仍是裸 `Command::new`。修法：各补 `crate::util::hide_window(&mut cmd)`。
-  确认有效：`:blog` 起停 / 打开 `@set` 各一次，用 EnumWindows 采样可见
-  `ConsoleWindowClass` / `CASCADIA_HOSTING_WINDOW_CLASS` 窗口应为 0。
+  仍是裸 `Command::new`，各补一句 `crate::util::hide_window(&mut cmd)` 即修完。
 - **窗口宽度记忆**：面板宽度固定按主屏 62%（高度随内容），拖边改过的宽度还没写回
   `gui.json`（`config.toml` 手写带注释，不能程序回写）。
-- **TUI 侧没跟进的新交互**：紧凑形态、双击执行、chip 配色只在 GUI 有（输入框的
-  provider chip 也不例外，TUI 只把前缀画成黄色加粗）；
-  `Ctrl+Tab` 在 GUI 是「两行卡片 / 单行密度」切换，TUI 仍是竖排详情（`ui.rs`），
-  而文案 `detail_mode_on/off` 按 GUI 语义写，TUI 会显示同样的字。
 
 > 2026-11-17 清理：原 6 条全部是「自动验过、只缺手点」的验收项（`@exp`、`@blog` 本地链路、
 > 开屏 / `@set` 对齐、WezTerm IME、剪贴板条目、FilmCraft 条目），按新规矩不算未完成，已删。
