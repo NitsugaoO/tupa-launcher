@@ -1,6 +1,6 @@
 # tupa-launcher 状态
 
-updated: 2026-12-02 · code: `a89ff98`（工作区有未提交代码改动：修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
+updated: 2026-12-02 · code: `cc06f29`（修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
 
 > 判断本文件是否过期：比较 `code` 与 `git log -1 --format=%h -- src Cargo.toml`。
 > 只改文档的提交不算过期。
@@ -13,7 +13,7 @@ updated: 2026-12-02 · code: `a89ff98`（工作区有未提交代码改动：修
 
 ## 阶段
 
-- **打字/展开闪跳与 WinRT 拉伸帧修复 + chip 绑定选框（2026-12-02，未提交）**：
+- **打字/展开闪跳与 WinRT 拉伸帧修复 + chip 绑定选框（2026-12-02）**：
   1. `vendor/gpui/src/platform/windows/directx_renderer.rs`：`SurfaceBrush` 从
      `CompositionStretch::Fill` 改为 `None` + 左上角对齐，并将 `comp.set_size`
      推迟到 `present()` 中 `swap_chain.Present()` 之后同步更新，消除窗口缩放时
@@ -29,7 +29,7 @@ updated: 2026-12-02 · code: `a89ff98`（工作区有未提交代码改动：修
      重合度（`1 - |marker_y - row_y| / row_h`），并在 `snapshot` 前先更新 `aim_marker`，
      解决按住 `↑`/`↓` 连续滚动时 chip 亮起与选框位置脱节的问题。
 
-- **`@set` 原生快读 + 选项秒出渐进回填（2026-12-02，未提交）**：
+- **`@set` 原生快读 + 选项秒出渐进回填（2026-12-02）**：
   原 `Switch::query` 对 6 项并行冷启动 `powershell.exe` 且全完才返回（实测 1350ms）。
   1. `src/actions.rs` & `Cargo.toml`：内置 `dark-mode`（`RegGetValueW`）、
      `keep-awake`（`CreateToolhelp32Snapshot`）、`clash-subscription`
