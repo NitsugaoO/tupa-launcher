@@ -9,13 +9,13 @@
 //! 命令统一走 `cmd /C`，在 worker 线程里执行并带超时；写命令还会把目标值
 //! 放到环境变量 `TUPA_VALUE` 里（内置脚本靠它取参数）。
 //!
-//! 内置了两项**不需要管理员权限**的开关：深色模式、屏幕亮度。
+//! 内置了深色模式、电池养护模式、节能模式、保持唤醒等开关。
 //! 用户 `~/.config/tupa-launcher/actions.toml` 里同 id 的条目会覆盖内置项。
 
 use std::collections::HashMap;
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -216,7 +216,6 @@ fn is_native_builtin(spec: &Spec) -> bool {
     match id {
         "dark-mode" => spec.get == powershell(DARK_GET),
         "keep-awake" => spec.get == powershell(KEEP_AWAKE_GET),
-        "clash-subscription" => spec.get == powershell(CLASH_INFO_GET),
         _ => false,
     }
 }
@@ -277,7 +276,6 @@ fn native_get(spec: &Spec) -> Option<Control> {
     match spec.id.as_deref()? {
         "dark-mode" => native_dark_mode(),
         "keep-awake" => native_keep_awake(),
-        "clash-subscription" => native_clash_info(),
         _ => None,
     }
 }
@@ -348,93 +346,6 @@ fn native_keep_awake() -> Option<Control> {
 #[cfg(not(windows))]
 fn native_keep_awake() -> Option<Control> {
     None
-}
-
-/// 读 `%APPDATA%\mihomo-party\profile.yaml` 解析当前订阅名与更新时间
-fn native_clash_info() -> Option<Control> {
-    let appdata = std::env::var_os("APPDATA")
-        .map(std::path::PathBuf::from)
-        .or_else(dirs::config_dir)?;
-    let profile_yaml = appdata.join("mihomo-party").join("profile.yaml");
-    let text = std::fs::read_to_string(profile_yaml).ok()?;
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()?
-        .as_millis() as i64;
-    let detail = parse_clash_profile_yaml(&text, now_ms)?;
-    Some(Control::Action { detail })
-}
-
-/// 解析 Clash Party 的 `profile.yaml`：行为与 `scripts/clash_info_get.ps1` 保持一致
-fn parse_clash_profile_yaml(text: &str, now_ms: i64) -> Option<String> {
-    #[derive(Default)]
-    struct ProfileEntry {
-        name: String,
-        updated: i64,
-    }
-
-    let mut current = String::new();
-    let mut items: HashMap<String, ProfileEntry> = HashMap::new();
-    let mut current_id = String::new();
-
-    for raw_line in text.lines() {
-        let line = raw_line.trim_start_matches('\u{feff}');
-        let trimmed = line.trim_start();
-        if let Some(after_dash) = trimmed.strip_prefix('-')
-            && let Some(id_rest) = after_dash.trim_start().strip_prefix("id:")
-            && let Some(id) = id_rest.split_whitespace().next()
-        {
-            current_id = id.to_string();
-            items.entry(current_id.clone()).or_default();
-        } else if !current_id.is_empty()
-            && line.len() > trimmed.len()
-            && let Some(rest) = trimmed.strip_prefix("name:")
-        {
-            if let Some(entry) = items.get_mut(&current_id) {
-                entry.name = rest.trim().to_string();
-            }
-        } else if !current_id.is_empty()
-            && line.len() > trimmed.len()
-            && let Some(rest) = trimmed.strip_prefix("updated:")
-        {
-            if let Ok(ts) = rest.trim().parse::<i64>()
-                && let Some(entry) = items.get_mut(&current_id)
-            {
-                entry.updated = ts;
-            }
-        } else if let Some(rest) = line.strip_prefix("current:")
-            && let Some(id) = rest.split_whitespace().next()
-        {
-            current = id.to_string();
-        }
-    }
-
-    if current.is_empty() {
-        return None;
-    }
-    let entry = items.get(&current)?;
-    let name = if entry.name.is_empty() {
-        current.as_str()
-    } else {
-        entry.name.as_str()
-    };
-    if entry.updated <= 0 {
-        return Some(format!("{name} · 从未更新"));
-    }
-    let span_ms = now_ms - entry.updated;
-    let minutes = span_ms as f64 / 60_000.0;
-    let hours = span_ms as f64 / 3_600_000.0;
-    let days = span_ms as f64 / 86_400_000.0;
-    let age = if minutes < 1.0 {
-        "刚刚".to_string()
-    } else if hours < 1.0 {
-        format!("{:.0} 分钟前", minutes)
-    } else if days < 1.0 {
-        format!("{:.0} 小时前", hours)
-    } else {
-        format!("{:.0} 天前", days)
-    };
-    Some(format!("{name} · {age}"))
 }
 
 /// 把某个条目设成新值。`value` 对 toggle 是 `"on"` / `"off"`，
@@ -694,30 +605,6 @@ fn builtin() -> Vec<Spec> {
             on_value: Some("on".to_string()),
             ..Spec::default()
         },
-        Spec {
-            id: Some("clash-subscription".to_string()),
-            title: i18n::action_clash_subscription().to_string(),
-            subtitle: "Clash Party".to_string(),
-            kind: SpecKind::Action,
-            group: i18n::action_group_network().to_string(),
-            get: powershell(CLASH_INFO_GET),
-            on: Some(powershell(CLASH_UPDATE)),
-            ..Spec::default()
-        },
-        Spec {
-            id: Some("brightness".to_string()),
-            title: i18n::action_brightness().to_string(),
-            subtitle: i18n::action_display().to_string(),
-            kind: SpecKind::Number,
-            group: i18n::action_group_display().to_string(),
-            get: powershell(BRIGHTNESS_GET),
-            set: Some(powershell(BRIGHTNESS_SET)),
-            min: Some(0),
-            max: Some(100),
-            step: Some(10),
-            suffix: "%".to_string(),
-            ..Spec::default()
-        },
     ]
 }
 
@@ -764,10 +651,6 @@ const DARK_GET: &str = include_str!("scripts/dark_get.ps1");
 const DARK_ON: &str = include_str!("scripts/dark_on.ps1");
 
 const DARK_OFF: &str = include_str!("scripts/dark_off.ps1");
-
-const BRIGHTNESS_GET: &str = include_str!("scripts/brightness_get.ps1");
-
-const BRIGHTNESS_SET: &str = include_str!("scripts/brightness_set.ps1");
 
 // ---------------------------------------------------------------------------
 // 电池养护模式：直接调 Vantage 的 IdeaBatteryAgent.dll（不需要管理员）
@@ -826,18 +709,6 @@ const ENERGY_SAVER_ON_BODY: &str = include_str!("scripts/energy_saver_on_body.ps
 const ENERGY_SAVER_OFF_BODY: &str = include_str!("scripts/energy_saver_off_body.ps1");
 
 // ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// Clash Party 订阅：读 profile.yaml 的当前订阅 + 上次更新时间，回车触发更新
-//
-// 更新流程：下载订阅 → 覆盖 profiles/<id>.yaml → 改 profile.yaml 的 updated
-// → 重启 Clash Party。只有它自己会重新生成 work/config.yaml，
-// 单靠内核 API reload 会丢掉端口 / TUN / 规则集等它合并出来的设置。
-// ---------------------------------------------------------------------------
-
-const CLASH_INFO_GET: &str = include_str!("scripts/clash_info_get.ps1");
-
-const CLASH_UPDATE: &str = include_str!("scripts/clash_update.ps1");
-
 // 保持唤醒：nosleep（D:\Softwares\nosleep\nosleep.exe）
 // ---------------------------------------------------------------------------
 
@@ -961,35 +832,5 @@ set = "perf {value}"
         );
         // 用户自己的 cmd 命令原样显示
         assert_eq!(display_command("echo 1"), "echo 1");
-    }
-
-    #[test]
-    fn parses_clash_profile_yaml_like_script() {
-        let yaml = r#"
-current: p2
-items:
-  - id: p1
-    name: 备用节点
-    updated: 0
-  - id: p2
-    name: 云上极速
-    updated: 1000000000
-"#;
-        // 刚刚
-        assert_eq!(
-            parse_clash_profile_yaml(yaml, 1_000_020_000).as_deref(),
-            Some("云上极速 · 刚刚")
-        );
-        // 3 小时前
-        assert_eq!(
-            parse_clash_profile_yaml(yaml, 1_000_000_000 + 3 * 3_600_000).as_deref(),
-            Some("云上极速 · 3 小时前")
-        );
-        // 从未更新
-        let yaml_zero = yaml.replace("current: p2", "current: p1");
-        assert_eq!(
-            parse_clash_profile_yaml(&yaml_zero, 2_000_000_000).as_deref(),
-            Some("备用节点 · 从未更新")
-        );
     }
 }

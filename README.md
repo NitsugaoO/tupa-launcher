@@ -29,7 +29,7 @@ cargo build --release
 ./target/release/tupa-launcher.exe --query ":app vsc"
 ./target/release/tupa-launcher.exe --query ":"        # 命令列表
 ./target/release/tupa-launcher.exe --query ":set"  # 开关 / 选项 / 数值
-./target/release/tupa-launcher.exe --apply brightness 50  # 直接执行一次开关写入
+./target/release/tupa-launcher.exe --apply dark-mode on  # 直接执行一次开关写入
 ```
 
 > 上面的 `:` 是默认前缀；如果你的 `config.toml` 里改成了别的（例如 `@`），
@@ -110,7 +110,7 @@ Copilot 键是个例外（它的原样组合被 shell 占着），但用钩子**
 | `:blog [new|manage|stop]` | 自己的博客：不带参数列**五个入口**——新建文章 / 本地预览 / 管理页 / GitHub Pages / Cloudflare。本地预览与管理页带状态列（「已在运行」/「未启动」）：**服务在跑就只开浏览器，没跑就先在后台起 `pnpm server` / `pnpm admin`，等端口真的监听上再打开**（不再重复起进程）。服务启动后是**静默后台进程（无窗口）**，所以在跑时会多出一条**停止本地预览 / 停止管理页**（只杀 node / pnpm / cmd，`taskkill /T` 连子进程；端口被别的程序占着时只报错不动手）；`:blog:stop` 一次停掉所有在跑的。`:blog:new <标题>` 在 `source/_posts` 新建文章并**用 VSCode 打开**（同名不覆盖，空参数列最近文章）；`:blog:manage` 直接到管理页 |
 | `:fav [类型] [关键词]` | 列出收藏（`:fav app` / `:fav web` 按类型过滤），`Ctrl+D` 收藏 / 取消收藏 |
 | `:cfg [关键词]` | 列出配置项（当前值 / 行号 / 说明），**回车在 VSCode 里跳到对应行** |
-| `:set [关键词]` | 应用内开关 / 选项 / 数值（深色模式、亮度、电池养护……），回车应用、`←/→` 调整、**不隐藏面板** |
+| `:set [关键词]` | 应用内开关 / 选项 / 数值（深色模式、电池养护、节能、保持唤醒），回车应用、`←/→` 调整、**不隐藏面板** |
 | `<名字>`（不带 `:`） | 整行交给默认 provider 当搜索词（默认 `all`：应用 + 历史混排；改成 `app` 就只搜应用） |
 
 命令前缀（`:app` / `:web:url`）在输入框里会**高亮成黄色**，一眼能看出当前在哪个命令。
@@ -212,10 +212,9 @@ Copilot 键是个例外（它的原样组合被 shell 占着），但用钩子**
 :set:all          连「不可用」的项一起列出
 ```
 
-内置六项**不需要管理员权限**的开关：
+内置四项**不需要管理员权限**的开关：
 
 - **深色模式**（写 `HKCU` 主题键 + 广播 `WM_SETTINGCHANGE`）
-- **屏幕亮度**（WMI 的 `WmiMonitorBrightness` / `WmiMonitorBrightnessMethods`，0~100，步长 10）
 - **电池养护模式**（反射调用 Lenovo Vantage 的 `IdeaBatteryAgent.dll`，`Storage` ↔ `Normal`）
 - **节能模式**（把联想 Vantage 的「静音省电」和 Windows 11 的 Energy Saver 合成一个开关：
   开 = 两边都开，关 = Vantage 回智能模式 + 关掉 Energy Saver。Energy Saver 走
@@ -223,9 +222,6 @@ Copilot 键是个例外（它的原样组合被 shell 占着），但用钩子**
   固定按钮一变就会误关蓝牙/开飞行模式），点完用注册表 `EnergySaverState` 校验）
 - **保持唤醒**（`D:\Softwares\nosleep\nosleep.exe` 的托盘进程：开 = 启动并立即阻止睡眠，
   关 = 结束进程；`get` 直接看进程是否存在）
-- **更新订阅**（Clash Party：读 `%APPDATA%\mihomo-party\profile.yaml` 的当前订阅与上次更新时间，
-  回车下载并覆盖 `profiles/<id>.yaml`、改 `updated`、重启 Clash Party ——
-  只有它自己会重新生成 `work/config.yaml`，单靠内核 API reload 会丢端口 / TUN / 规则集）
 
 选中一行后：`←/→` 改本地值，`Enter` 写出去；状态显示在行尾（`开` / `关` / `80%`）。
 写操作在后台 worker 里跑（普通条目 5 秒超时；`kind = "action"` 60 秒，`timeout` 可覆盖），

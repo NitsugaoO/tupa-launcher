@@ -754,10 +754,6 @@ pub fn action_group_appearance() -> &'static str {
     t("外观", "Appearance")
 }
 
-pub fn action_brightness() -> &'static str {
-    t("屏幕亮度", "Brightness")
-}
-
 pub fn action_battery_care() -> &'static str {
     t("电池养护模式", "Battery conservation")
 }
@@ -770,24 +766,8 @@ pub fn action_group_power() -> &'static str {
     t("电源", "Power")
 }
 
-pub fn action_clash_subscription() -> &'static str {
-    t("更新订阅", "Update subscription")
-}
-
-pub fn action_group_network() -> &'static str {
-    t("网络", "Network")
-}
-
 pub fn action_keep_awake() -> &'static str {
     t("保持唤醒", "Keep awake")
-}
-
-pub fn action_display() -> &'static str {
-    t("内置屏幕", "Built-in display")
-}
-
-pub fn action_group_display() -> &'static str {
-    t("显示", "Display")
 }
 
 // ---------------------------------------------------------------------------

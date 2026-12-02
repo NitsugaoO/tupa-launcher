@@ -175,7 +175,7 @@ command = "taskmgr"
 #
 # 不在这个文件里配置。开关 / 选项 / 数值写在独立文件
 # ~/.config/tupa-launcher/actions.toml 里（不写则该命令只用内置的
-# 深色模式 / 屏幕亮度 / 电池养护模式 / 节能模式 / 保持唤醒）。格式见 README 的「应用内开关」一节：
+# 深色模式 / 电池养护模式 / 节能模式 / 保持唤醒）。格式见 README 的「应用内开关」一节：
 #
 #   [[items]]
 #   kind = "toggle"            # toggle / choice / number
