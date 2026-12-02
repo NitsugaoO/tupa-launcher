@@ -1,6 +1,6 @@
 # tupa-launcher 状态
 
-updated: 2026-11-28 · code: `a89ff98`（WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
+updated: 2026-12-02 · code: `a89ff98`（工作区有未提交代码改动：修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
 
 > 判断本文件是否过期：比较 `code` 与 `git log -1 --format=%h -- src Cargo.toml`。
 > 只改文档的提交不算过期。
@@ -12,6 +12,34 @@ updated: 2026-11-28 · code: `a89ff98`（WinRT 合成层裁剪圆角亚克力 + 
 > **每次会话收尾只需要改这一个文件的两节**（阶段 / 未完成），并更新首行。
 
 ## 阶段
+
+- **打字/展开闪跳与 WinRT 拉伸帧修复 + chip 绑定选框（2026-12-02，未提交）**：
+  1. `vendor/gpui/src/platform/windows/directx_renderer.rs`：`SurfaceBrush` 从
+     `CompositionStretch::Fill` 改为 `None` + 左上角对齐，并将 `comp.set_size`
+     推迟到 `present()` 中 `swap_chain.Present()` 之后同步更新，消除窗口缩放时
+     视觉树先扩而 SwapChain 还是旧帧导致的拉伸帧。
+  2. `vendor/gpui/src/platform/windows/events.rs` & `window.rs`：`WM_SIZE`
+     重建缓冲区后立即 `draw_window` 同步绘制一帧；`WindowsWindow::resize` 补
+     `SWP_NOZORDER | SWP_NOACTIVATE`。
+  3. `src/gui/mod.rs`：`input_row` / `separator` / `status_bar` 补 `.flex_shrink_0()`
+     与 `root.overflow_hidden()`；`app.pending` 期间暂缓高度变更（最多 80ms）、
+     窗口仍停在紧凑高度时不先画列表（等 `WM_SIZE` 扩开再开始 120ms 淡入），
+     并对 `resize` 去重及在 `hide()` 时缩回紧凑高度，消除输入首字符的闪跳。
+  4. `src/gui/mod.rs`：卡片模式下 `chip_progress_raw` 改为直接绑定 `marker_y`
+     重合度（`1 - |marker_y - row_y| / row_h`），并在 `snapshot` 前先更新 `aim_marker`，
+     解决按住 `↑`/`↓` 连续滚动时 chip 亮起与选框位置脱节的问题。
+
+- **`@set` 原生快读 + 选项秒出渐进回填（2026-12-02，未提交）**：
+  原 `Switch::query` 对 6 项并行冷启动 `powershell.exe` 且全完才返回（实测 1350ms）。
+  1. `src/actions.rs` & `Cargo.toml`：内置 `dark-mode`（`RegGetValueW`）、
+     `keep-awake`（`CreateToolhelp32Snapshot`）、`clash-subscription`
+     （直接解析 `profile.yaml`）在不被用户 `actions.toml` 覆盖时走原生 Rust 快读；
+     新增 5s 状态缓存（`apply` 写操作后失效）。
+  2. `src/providers/mod.rs`、`switch.rs`、`app.rs`、`i18n.rs`、`ui.rs`、`gui/mod.rs`：
+     `Control` 新增 `Loading`（`…`），`Provider` 新增 `query_progressive`。
+     `@set` 立即下发全部选项（快读/缓存带真实状态、未缓存慢项先显示 `…`），
+     独立线程并发跑完慢项（Vantage / 亮度 / 自定义项）后按同 `generation` +
+     `keep_selection: true` 原地回填；CLI `--query "@set"` 仍同步返回完整结果（~1s）。
 
 - **亚克力圆角零溢出 + 边框圆润抗锯齿（2026-11-28，WinRT 重构）**：
   原 `SetWindowCompositionAttribute`（SWCA）亚克力按窗口矩形铺底且不跟随圆角裁剪，
@@ -456,6 +484,7 @@ updated: 2026-11-28 · code: `a89ff98`（WinRT 合成层裁剪圆角亚克力 + 
   - 选框：独立绝对定位层，`marker_y` 插值（0.55）；坐标基准是 `marker_y - first*row_h`
     （inner 只渲染可视区那几行，第一行在 y=0）
   - chip：`marker_moving` 期间不点亮；新行按时间渐入、旧行按时间渐隐（140ms）
+    ← 已被「卡片模式 chip_progress 直接绑定 marker_y 重合度（2026-12-02）」取代（仅 detail 模式保留时间渐变）。
   - 光标：绝对定位，`caret_x` 插值（0.55）+ 折叠闪烁；IME 预编辑时跟在拼音后面
   - `[gui] animations = false` 一键全关（连 `on_next_frame` 都不注册，静止零重绘）
 - **detail 模式并进统一列表（2026-11-17 晚）**：行高按「最大列数」统一后，和普通模式共用
