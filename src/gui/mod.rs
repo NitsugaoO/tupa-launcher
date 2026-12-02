@@ -303,6 +303,12 @@ struct Panel {
     poll_alive: Arc<std::sync::atomic::AtomicBool>,
     /// 上一次起轮询的时刻（重启节流用）
     poll_started_at: Option<std::time::Instant>,
+    /// 已排队的下一帧 resize 目标高度（避免异步 SetWindowPos 落地前每帧重复派发）
+    pending_resize: Option<f32>,
+    /// `app.pending` 首次变成 true 的时间（防止在查询返回前用过期列表撑大/缩回窗口）
+    pending_since: Option<std::time::Instant>,
+    /// 上一帧是否因等待快速查询而暂缓了窗口高度变更
+    holding_resize: bool,
 }
 
 /// 面板的外观开关（`[gui]` 里那几项），打包传进来免得 `Panel::new` 参数爆炸。
@@ -453,6 +459,9 @@ impl Panel {
             steam_rx,
             poll_alive,
             poll_started_at: Some(std::time::Instant::now()),
+            pending_resize: None,
+            pending_since: None,
+            holding_resize: false,
         }
     }
 
@@ -582,15 +591,24 @@ impl Panel {
                     }
 
                     let was_pending = panel.app.pending;
-                    panel.app.drain_events();
+                    let got_events = panel.app.drain_events();
                     // 图标 / favicon / Steam 封面的收取抽成方法：`render` 里也调一次，
                     // 这样即使这条循环哪天又挂了，只要有一次重绘图标也能补上。
                     let got_background = panel.collect_background();
                     let now_pending = panel.app.pending;
-                    if got_background || was_pending != now_pending {
+                    let has_loading = panel
+                        .app
+                        .items
+                        .iter()
+                        .any(|item| matches!(item.control, crate::providers::Control::Loading));
+                    let hold_expired = panel.holding_resize
+                        && panel
+                            .pending_since
+                            .is_some_and(|at| at.elapsed() >= Duration::from_millis(80));
+                    if got_events || got_background || was_pending != now_pending || hold_expired {
                         cx.notify();
                     }
-                    now_pending
+                    now_pending || has_loading
                 }) {
                     Ok(next) => pending = next,
                     Err(_) => {
@@ -716,7 +734,7 @@ impl Panel {
                             let hide = self.app.run_menu(menu.row, action);
                             if hide {
                                 self.app.should_hide = false;
-                                self.hide();
+                                self.hide(window);
                             }
                         }
                         cx.notify();
@@ -984,7 +1002,7 @@ impl Panel {
 
         if self.app.should_hide {
             self.app.should_hide = false;
-            self.hide();
+            self.hide(window);
             return;
         }
         if self.app.should_quit {
@@ -1056,14 +1074,14 @@ impl Panel {
     }
 
     /// 双击列表项 = 按回车（执行当前项）
-    fn run_selected(&mut self, cx: &mut Context<Self>) {
+    fn run_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.app.on_key(crossterm::event::KeyEvent::new(
             crossterm::event::KeyCode::Enter,
             crossterm::event::KeyModifiers::NONE,
         ));
         if self.app.should_hide {
             self.app.should_hide = false;
-            self.hide();
+            self.hide(window);
         }
         if self.app.should_quit {
             cx.quit();
@@ -1075,7 +1093,7 @@ impl Panel {
     /// TUI 的 `main.rs` 一直是 `app.reset()` + `hide_panel`，GUI 少了 `reset()` ——
     /// 表现就是「执行完再唤起，输入框里还是上次那行字」（2026-11-19 用户反馈）。
     /// 托盘 / 热键的 `ShowWindow` 不经过 `Panel`，所以只能在隐藏侧清。
-    fn hide(&mut self) {
+    fn hide(&mut self, window: &mut Window) {
         self.app.reset();
         self.hint_open = false;
         self.list_mode = false;
@@ -1084,6 +1102,8 @@ impl Panel {
         self.help = false;
         self.text_block = None;
         self.cursor_on = true;
+        self.pending_since = None;
+        self.holding_resize = false;
         // 动画位置也归零：下次唤起从列表顶部起步，选框不会残留在上一次的位置
         self.marker_y = 0.0;
         self.marker_from = 0.0;
@@ -1091,6 +1111,11 @@ impl Panel {
         self.scroll_y = 0.0;
         self.scroll_from = 0.0;
         self.scroll_target = 0.0;
+        let compact_h = self.compact_height();
+        if (f32::from(window.bounds().size.height) - compact_h).abs() > 1.0 {
+            self.pending_resize = Some(compact_h);
+            window.resize(size(window.bounds().size.width, px(compact_h)));
+        }
         #[cfg(windows)]
         crate::util::hide_panel(PanelKind::Gui);
     }
@@ -1186,6 +1211,7 @@ impl Panel {
             .relative()
             .h(px(style::INPUT_HEIGHT))
             .w_full()
+            .flex_shrink_0()
             .flex()
             .flex_row()
             .items_center()
@@ -1379,7 +1405,12 @@ impl Panel {
     }
 
     fn separator(&self, p: Palette) -> AnyElement {
-        div().h(px(1.)).w_full().bg(p.border).into_any_element()
+        div()
+            .h(px(1.))
+            .w_full()
+            .flex_shrink_0()
+            .bg(p.border)
+            .into_any_element()
     }
 
     /// 输入框下面那块：紧凑模式下空输入时整块隐藏（只留一条输入行）
@@ -1533,21 +1564,13 @@ impl Panel {
             moving = true;
         }
 
-        // chip 渐变（新行渐入 / 旧行渐隐）还在进行中 → 继续按 60fps 重绘
+        // detail 模式才走独立的时间渐变
         if self.marker_moving
-            || self.chip_settled_at.elapsed().as_secs_f32() < style::CHIP_FADE_SECS
-            || (self.chip_from.is_some()
+            || (self.app.detail
+                && self.chip_from.is_some()
                 && self.chip_fade_start.elapsed().as_secs_f32() < style::CHIP_FADE_SECS)
         {
             moving = true;
-        }
-
-        let diff = self.caret_target - self.caret_x;
-        if diff.abs() > style::SCROLL_SNAP {
-            self.caret_x += diff * style::MOVE_EASE;
-            moving = true;
-        } else if self.caret_x != self.caret_target {
-            self.caret_x = self.caret_target;
         }
 
         moving
@@ -1577,25 +1600,28 @@ impl Panel {
         if !self.animations {
             return f32::from(selected == Some(index));
         }
+        // 卡片模式有物理滑动的选框（`marker_y`）：chip 的亮起进度直接绑定选框位置
+        // 落在哪一行（覆盖度 `1 - |marker_y - row_y| / row_h`）。
+        // 这样不管单步移动还是按住 ↑↓ 连滚，亮起的永远是选框此刻真正压住的那一行，
+        // 选框追赶途中不会把前面目标行的 chip 提前点亮，也不会落下「两个亮着」或
+        // 「刚压上去却先熄灭」的割裂感。
+        if !self.app.detail {
+            let row_h = self.row_height().max(1.0);
+            let row_y = index as f32 * row_h;
+            let distance = (self.marker_y - row_y).abs();
+            let overlap = (1.0 - distance / row_h).clamp(0.0, 1.0);
+            if overlap > 0.0 || selected != Some(index) {
+                return overlap;
+            }
+            // 选框正在跨越中间多行赶路时，只有「选框完全压到目标行」才亮起；
+            // 若目标距选框很远，目标行保持熄灭等待选框滑到（overlap=0）。
+            return 0.0;
+        }
+        // detail 模式没有滑动选框，沿用按时间渐入/渐隐
         let fade = style::CHIP_FADE_SECS;
         if selected == Some(index) {
-            if self.app.detail {
-                // detail 模式没有选框滑动，按「选中变化的时刻」0 → 1 渐入。
-                // 这里**不能用 `chip_settled_at`**：marker 落地时会重置它，
-                // 渐入到一半被重置回 0 就是那个「闪」。
-                return (self.chip_fade_start.elapsed().as_secs_f32() / fade).clamp(0.0, 1.0);
-            }
-            if !self.marker_moving {
-                // 落地后从 85% 续到 100%
-                let rest = (self.chip_settled_at.elapsed().as_secs_f32() / fade).clamp(0.0, 1.0);
-                return 0.85 + rest * 0.15;
-            }
-            // 滑动中：**按时间**渐入（不用「离目标多远」——滑动太快，距离曲线两三帧就冲完，
-            // 看起来像闪一下）。延迟 40ms 起头，140ms 内到 85%，剩下 15% 落地后补满。
-            let elapsed = self.chip_fade_start.elapsed().as_secs_f32();
-            ((elapsed - 0.04).max(0.0) / fade).clamp(0.0, 1.0) * 0.85
+            (self.chip_fade_start.elapsed().as_secs_f32() / fade).clamp(0.0, 1.0)
         } else if self.chip_from == Some(index) {
-            // 旧行：从 1 渐隐到 0
             1.0 - (self.chip_fade_start.elapsed().as_secs_f32() / fade).clamp(0.0, 1.0)
         } else {
             0.0
@@ -1610,8 +1636,7 @@ impl Panel {
         self.marker_moving
             || (self.scroll_target - self.scroll_y).abs() > style::SCROLL_SNAP
             || (self.caret_target - self.caret_x).abs() > style::SCROLL_SNAP
-            || self.chip_fade_start.elapsed().as_secs_f32() < style::CHIP_FADE_SECS
-            || self.chip_settled_at.elapsed().as_secs_f32() < style::CHIP_FADE_SECS
+            || (self.app.detail && self.chip_fade_start.elapsed().as_secs_f32() < style::CHIP_FADE_SECS)
             || self.reveal_started.elapsed().as_secs_f32() < style::REVEAL_SECS
             || self.needs_scroll_raw()
     }
@@ -1822,10 +1847,14 @@ impl Panel {
         self.app.input.is_empty() && self.app.completion.is_none() && !self.hint_open
     }
 
+    /// 紧凑形态（只有输入行）的窗口高度
+    fn compact_height(&self) -> f32 {
+        style::PADDING * 2.0 + style::BORDER * 2.0 + style::INPUT_HEIGHT
+    }
+
     /// 窗口应该多高：紧凑时只有输入行，展开时按结果行数算（条数见 `max_visible_rows()`）
     fn desired_height(&self) -> f32 {
-        let border = style::BORDER * 2.0;
-        let base = style::PADDING * 2.0 + border + style::INPUT_HEIGHT + 1.0;
+        let base = self.compact_height() + 1.0;
 
         if self.compact() && !self.help {
             return base - 1.0; // 不画分隔线
@@ -1924,17 +1953,22 @@ impl Panel {
         };
         self.row_metrics = metrics;
 
+        let detail = self.app.detail;
+        let row_h = self.row_height();
+
+        // 先更新选框目标再拍 `snapshot`，这样同一帧里 `chip_progress` 能与选框位置完全对齐
+        if let Some(index) = self.app.list_state.selected() {
+            self.aim_marker(index as f32 * row_h);
+        } else {
+            self.aim_marker(0.0);
+        }
+
         // 图标只对「可视区附近」的行提取（首屏 ~11 个），没 cache 的才走 COM + GDI；
         // 不能遍历全部条目 —— 74 个应用全解析一遍会让首屏明显迟滞。
         self.prefetch_icons();
 
         let rows = Arc::new(self.snapshot(metrics));
         let panel = cx.entity().downgrade();
-
-        // 行高：普通模式固定；detail 模式按「最大列数」统一（所有行等高才能复用
-        // 虚拟窗口 + 平滑滚动 + 选框滑动这套，多算的几像素对少列条目只是留白）
-        let detail = self.app.detail;
-        let row_h = self.row_height();
 
         // 自己算「可视窗口 + 垂直偏移」，这样才能做平滑滚动
         // （GPUI 的 `uniform_list` 只能瞬间 scroll_to_item，没法插值）
@@ -1964,52 +1998,6 @@ impl Panel {
         }
         self.scroll_target = self.scroll_target.clamp(0.0, self.scroll_max);
         self.scroll_y = self.scroll_y.clamp(0.0, self.scroll_max);
-
-        {
-            use std::sync::atomic::{AtomicIsize, Ordering};
-            static LAST: AtomicIsize = AtomicIsize::new(isize::MAX);
-            let sel = self
-                .app
-                .list_state
-                .selected()
-                .map_or(-1isize, |index| index as isize);
-            if LAST.swap(sel, Ordering::Relaxed) != sel {
-                debug_log(&format!(
-                    "scroll: sel={:?} rows={} row_h={:.1} vp={:.1} max={:.1} y={:.1} target={:.1}",
-                    self.app.list_state.selected(),
-                    rows.len(),
-                    row_h,
-                    self.scroll_viewport,
-                    self.scroll_max,
-                    self.scroll_y,
-                    self.scroll_target
-                ));
-            }
-        }
-
-        // 选框滑动的目标位置
-        {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            static N: AtomicUsize = AtomicUsize::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 5 {
-                debug_log(&format!(
-                    "marker: sel={:?} row_h={} scroll_y={:.1} target={:.1} cur={:.1} rows={} viewport={:.1}",
-                    self.app.list_state.selected(),
-                    row_h,
-                    self.scroll_y,
-                    self.marker_target,
-                    self.marker_y,
-                    rows.len(),
-                    self.scroll_viewport
-                ));
-            }
-        }
-        // 选框目标：目标没变就不重置起点（每帧都重置会让动画永远走不完）
-        if let Some(index) = self.app.list_state.selected() {
-            self.aim_marker(index as f32 * row_h);
-        } else {
-            self.aim_marker(0.0);
-        }
 
         // 只渲染可视区附近的行
         let first = ((self.scroll_y / row_h).floor() as usize).saturating_sub(1);
@@ -2320,14 +2308,14 @@ impl Panel {
         for (index, (label, pick)) in items.into_iter().enumerate() {
             let highlighted = selected == Some(index);
             let click = cx.listener(
-                move |panel: &mut Panel, _: &gpui::ClickEvent, _window, cx| {
+                move |panel: &mut Panel, _: &gpui::ClickEvent, window, cx| {
                     panel.menu = None;
                     match pick {
                         PopupPick::Menu { row, action } => {
                             let hide = panel.app.run_menu(row, action);
                             if hide {
                                 panel.app.should_hide = false;
-                                panel.hide();
+                                panel.hide(window);
                             }
                         }
                         PopupPick::Completion => panel.app.complete_to(index),
@@ -2379,6 +2367,7 @@ impl Panel {
 
         div()
             .h(px(style::STATUS_HEIGHT))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_between()
@@ -2495,7 +2484,7 @@ fn row_click_handler(
     index: usize,
 ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static {
     let panel = panel.clone();
-    move |event, _window, cx| {
+    move |event, window, cx| {
         // 右键也会走 click 事件：这里只认左键（否则右键单击会被当成「选中 + 关菜单」
         // 之外的意外行为，双击右键更会直接执行）
         let double = matches!(
@@ -2510,7 +2499,7 @@ fn row_click_handler(
             panel.hint_open = true;
             panel.app.list_state.select(Some(index));
             if double {
-                panel.run_selected(cx);
+                panel.run_selected(window, cx);
             }
             cx.notify();
         });
@@ -3014,20 +3003,55 @@ impl Render for Panel {
             // 先记下「上一行的选中项」，再更新 —— 顺序反了的话旧行永远不渐隐
             self.chip_from = self.last_selected;
             self.last_selected = selected;
-            // 先熄灭 chip：不然新选中行会先用「点亮」状态渲染一帧，再被 animate 关掉 → 闪
-            if self.animations {
-                self.marker_moving = true;
-            }
-            // 旧选中行的 chip 从彩色渐隐回灰（`chip_from` 上面已经记好，别再覆盖成新值）
+            // detail 模式没有滑动选框，沿用时间渐变
             self.chip_fade_start = std::time::Instant::now();
-            // detail 模式没有选框滑动，直接从现在开始渐入，所以也记一个起点
-            self.chip_settled_at = std::time::Instant::now();
             // 滚动动画从头开始（每换一行都从「贴左边」开始走）
             self.scroll_started = std::time::Instant::now();
         }
 
-        // 从紧凑形态展开时，列表淡入
-        let compact_now = self.compact() && !self.help;
+        // 记录待查询时间：输入变了但后台还没回来时，先稳住当前高度（最多暂缓 80ms），
+        // 避免拿过期 `items` 把窗口先撑大再缩回造成跳动。
+        if self.app.pending {
+            if self.pending_since.is_none() {
+                self.pending_since = Some(std::time::Instant::now());
+            }
+        } else {
+            self.pending_since = None;
+        }
+        let hold_resize = self.app.pending
+            && !self.help
+            && self
+                .pending_since
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(80));
+        self.holding_resize = hold_resize;
+
+        // 高度跟内容走（紧凑态只有输入行、出结果后向下展开）。
+        // 用 `window.on_next_frame` 推后一帧再 resize：直接在 render 里调会触发
+        // 同步 relayout/render → "cannot update Panel while it is already being updated"。
+        // 尺寸是**逻辑像素**，GPUI 自己会处理 DPI（Win32 SetWindowPos 那条路走不通：
+        // 请求 132px 实际窗口还是 66px，说明系统按 DPI 又缩了一次）。
+        let current = f32::from(window.bounds().size.height);
+        let still_compact_window = current <= self.compact_height() + 2.0;
+
+        if !hold_resize {
+            let wanted = self.desired_height().min(self.max_height);
+            if (current - wanted).abs() <= 1.0 {
+                self.pending_resize = None;
+            } else if self
+                .pending_resize
+                .is_none_or(|queued| (queued - wanted).abs() > 0.5)
+            {
+                self.pending_resize = Some(wanted);
+                let width = window.bounds().size.width;
+                window.on_next_frame(move |window, _cx| {
+                    window.resize(size(width, px(wanted)));
+                });
+            }
+        }
+
+        // 在 SetWindowPos 真正把窗口撑大前，若窗口仍停在紧凑高度，先只画输入行，
+        // 避免 status_bar / 列表强行把 input_row 挤扁，也保证 120ms 淡入从窗口扩开时起跑。
+        let compact_now = (self.compact() && !self.help) || still_compact_window;
         if self.was_compact && !compact_now {
             self.reveal_started = std::time::Instant::now();
         }
@@ -3103,19 +3127,6 @@ impl Render for Panel {
             }
         }
 
-        // 高度跟内容走（紧凑态只有输入行、出结果后向下展开）。
-        // 用 `window.on_next_frame` 推后一帧再 resize：直接在 render 里调会触发
-        // 同步 relayout/render → "cannot update Panel while it is already being updated"。
-        // 尺寸是**逻辑像素**，GPUI 自己会处理 DPI（Win32 SetWindowPos 那条路走不通：
-        // 请求 132px 实际窗口还是 66px，说明系统按 DPI 又缩了一次）。
-        let wanted = self.desired_height().min(self.max_height);
-        let current = f32::from(window.bounds().size.height);
-        if (current - wanted).abs() > 1.0 {
-            let width = window.bounds().size.width;
-            window.on_next_frame(move |window, _cx| {
-                window.resize(size(width, px(wanted)));
-            });
-        }
         let p = self.palette;
         let compact = compact_now;
         let reveal = (self.reveal_started.elapsed().as_secs_f32() / style::REVEAL_SECS).min(1.0);
@@ -3124,6 +3135,7 @@ impl Render for Panel {
             .size_full()
             .flex()
             .flex_col()
+            .overflow_hidden()
             .bg(if self.opaque_fallback {
                 // 亚克力被系统关掉时，窗口底是白的 —— 再半透明就什么都看不清了
                 p.background
@@ -3207,7 +3219,7 @@ fn control_color(control: &crate::providers::Control, p: &Palette) -> Rgba {
         Control::Toggle { value: false } => p.dim,
         Control::Choice { .. } | Control::Number { .. } => p.accent,
         Control::Action { .. } => p.muted,
-        Control::Unavailable => p.faint,
+        Control::Loading | Control::Unavailable => p.faint,
         Control::Run => p.dim,
     }
 }

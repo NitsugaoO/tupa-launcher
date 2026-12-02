@@ -323,8 +323,9 @@ impl App {
         self.pending = true;
     }
 
-    /// 收取后台结果（非阻塞）
-    pub fn drain_events(&mut self) {
+    /// 收取后台结果（非阻塞），返回本次是否处理了有效事件
+    pub fn drain_events(&mut self) -> bool {
+        let mut changed = false;
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
                 Evt::Results {
@@ -332,10 +333,13 @@ impl App {
                     items,
                     columns,
                     layout,
+                    keep_selection,
                 } => {
                     if generation != self.generation {
                         continue; // 过期结果
                     }
+                    changed = true;
+                    let prev_selected = self.list_state.selected();
                     self.items = items;
                     self.columns = columns;
                     self.layout = layout;
@@ -344,8 +348,11 @@ impl App {
                     // 后台结果里没有 clip 那一行时，把同步算好的那条补回最前面
                     self.merge_clip();
 
-                    // 切换开关后刷新时留在原位置，不要跳回第一条
-                    let keep = self.pending_selection.take();
+                    // 切换开关后刷新 / 渐进回填时留在原位置，不要跳回第一条
+                    let keep = self
+                        .pending_selection
+                        .take()
+                        .or_else(|| keep_selection.then_some(prev_selected).flatten());
                     self.list_state = ListState::default();
                     if !self.items.is_empty() {
                         let index = keep
@@ -360,6 +367,7 @@ impl App {
                     if generation != self.generation {
                         continue; // 等待期间输入变了，状态栏就不再提示
                     }
+                    changed = true;
                     let (message, is_error) = match result {
                         Ok(message) => (message, false),
                         Err(error) => (error, true),
@@ -370,6 +378,7 @@ impl App {
                 }
             }
         }
+        changed
     }
 
     pub fn active_description(&self) -> &str {
@@ -613,6 +622,10 @@ impl App {
             },
             Control::Number { value, .. } => value.to_string(),
             Control::Action { .. } => String::new(),
+            Control::Loading => {
+                self.status = Some((i18n::control_loading_hint().to_string(), false));
+                return true;
+            }
             Control::Unavailable => {
                 self.status = Some((i18n::control_unavailable_hint().to_string(), true));
                 return true;

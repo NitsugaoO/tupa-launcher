@@ -12,8 +12,10 @@
 //! 内置了两项**不需要管理员权限**的开关：深色模式、屏幕亮度。
 //! 用户 `~/.config/tupa-launcher/actions.toml` 里同 id 的条目会覆盖内置项。
 
+use std::collections::HashMap;
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -36,6 +38,44 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// Clash 订阅更新 = 下载 + 覆盖两个 yaml + 停进程 + 等 800ms + 起进程 + 等 2s，
 /// 固定开销就 ~3s，碰上慢网 5s 必然报「执行超时」。
 const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 慢项状态缓存的新鲜度阈值（打字过滤 `@set 关键词` 时直接复用，免得每击重跑 PowerShell）
+const CACHE_FRESH: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct CachedControl {
+    control: Control,
+    fetched_at: Instant,
+}
+
+fn cache() -> &'static Mutex<HashMap<String, CachedControl>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedControl>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 查缓存的状态，返回 `(Control, 是否仍在新鲜期内)`。
+pub fn cached_control(id: &str) -> Option<(Control, bool)> {
+    let map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let entry = map.get(id)?;
+    Some((entry.control.clone(), entry.fetched_at.elapsed() < CACHE_FRESH))
+}
+
+fn store_cache(id: &str, control: &Control) {
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    map.insert(
+        id.to_string(),
+        CachedControl {
+            control: control.clone(),
+            fetched_at: Instant::now(),
+        },
+    );
+}
+
+/// 写完某项后清掉它的缓存，保证马上能重探最新状态
+pub fn invalidate_cache(id: &str) {
+    let mut map = cache().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(id);
+}
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default)]
@@ -164,8 +204,35 @@ fn merge(list: &mut Vec<Spec>, user: Vec<Spec>) {
     list.extend(user);
 }
 
+/// 该条目是否走原生快读（毫秒内返回，无需起 PowerShell / 走后台占位）
+pub fn is_fast(spec: &Spec) -> bool {
+    is_native_builtin(spec)
+}
+
+fn is_native_builtin(spec: &Spec) -> bool {
+    let Some(id) = spec.id.as_deref() else {
+        return false;
+    };
+    match id {
+        "dark-mode" => spec.get == powershell(DARK_GET),
+        "keep-awake" => spec.get == powershell(KEEP_AWAKE_GET),
+        "clash-subscription" => spec.get == powershell(CLASH_INFO_GET),
+        _ => false,
+    }
+}
+
 /// 读一个条目当前的状态（失败 = [`Control::Unavailable`]）
 pub fn get_control(spec: &Spec) -> Control {
+    let control = if is_native_builtin(spec) {
+        native_get(spec).unwrap_or(Control::Unavailable)
+    } else {
+        script_get_control(spec)
+    };
+    store_cache(&spec.id(), &control);
+    control
+}
+
+fn script_get_control(spec: &Spec) -> Control {
     let Ok(output) = run_script(&spec.get, None, spec.limit()) else {
         return Control::Unavailable;
     };
@@ -206,6 +273,170 @@ pub fn get_control(spec: &Spec) -> Control {
     }
 }
 
+fn native_get(spec: &Spec) -> Option<Control> {
+    match spec.id.as_deref()? {
+        "dark-mode" => native_dark_mode(),
+        "keep-awake" => native_keep_awake(),
+        "clash-subscription" => native_clash_info(),
+        _ => None,
+    }
+}
+
+/// 读 HKCU\...\Personalize\AppsUseLightTheme（0 = 深色模式开）
+#[cfg(windows)]
+fn native_dark_mode() -> Option<Control> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows::core::w;
+
+    let mut value: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+            w!("AppsUseLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut _ as *mut _),
+            Some(&mut size),
+        )
+    };
+    status.is_ok().then_some(Control::Toggle { value: value == 0 })
+}
+
+#[cfg(not(windows))]
+fn native_dark_mode() -> Option<Control> {
+    None
+}
+
+/// 枚举进程快照查 `nosleep.exe` 是否正在运行
+#[cfg(windows)]
+fn native_keep_awake() -> Option<Control> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut running = false;
+    if unsafe { Process32FirstW(snapshot, &mut entry) }.is_ok() {
+        loop {
+            let len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+            if name.eq_ignore_ascii_case("nosleep.exe") || name.eq_ignore_ascii_case("nosleep") {
+                running = true;
+                break;
+            }
+            if unsafe { Process32NextW(snapshot, &mut entry) }.is_err() {
+                break;
+            }
+        }
+    }
+    let _ = unsafe { CloseHandle(snapshot) };
+    Some(Control::Toggle { value: running })
+}
+
+#[cfg(not(windows))]
+fn native_keep_awake() -> Option<Control> {
+    None
+}
+
+/// 读 `%APPDATA%\mihomo-party\profile.yaml` 解析当前订阅名与更新时间
+fn native_clash_info() -> Option<Control> {
+    let appdata = std::env::var_os("APPDATA")
+        .map(std::path::PathBuf::from)
+        .or_else(dirs::config_dir)?;
+    let profile_yaml = appdata.join("mihomo-party").join("profile.yaml");
+    let text = std::fs::read_to_string(profile_yaml).ok()?;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis() as i64;
+    let detail = parse_clash_profile_yaml(&text, now_ms)?;
+    Some(Control::Action { detail })
+}
+
+/// 解析 Clash Party 的 `profile.yaml`：行为与 `scripts/clash_info_get.ps1` 保持一致
+fn parse_clash_profile_yaml(text: &str, now_ms: i64) -> Option<String> {
+    #[derive(Default)]
+    struct ProfileEntry {
+        name: String,
+        updated: i64,
+    }
+
+    let mut current = String::new();
+    let mut items: HashMap<String, ProfileEntry> = HashMap::new();
+    let mut current_id = String::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim_start_matches('\u{feff}');
+        let trimmed = line.trim_start();
+        if let Some(after_dash) = trimmed.strip_prefix('-')
+            && let Some(id_rest) = after_dash.trim_start().strip_prefix("id:")
+            && let Some(id) = id_rest.split_whitespace().next()
+        {
+            current_id = id.to_string();
+            items.entry(current_id.clone()).or_default();
+        } else if !current_id.is_empty()
+            && line.len() > trimmed.len()
+            && let Some(rest) = trimmed.strip_prefix("name:")
+        {
+            if let Some(entry) = items.get_mut(&current_id) {
+                entry.name = rest.trim().to_string();
+            }
+        } else if !current_id.is_empty()
+            && line.len() > trimmed.len()
+            && let Some(rest) = trimmed.strip_prefix("updated:")
+        {
+            if let Ok(ts) = rest.trim().parse::<i64>()
+                && let Some(entry) = items.get_mut(&current_id)
+            {
+                entry.updated = ts;
+            }
+        } else if let Some(rest) = line.strip_prefix("current:")
+            && let Some(id) = rest.split_whitespace().next()
+        {
+            current = id.to_string();
+        }
+    }
+
+    if current.is_empty() {
+        return None;
+    }
+    let entry = items.get(&current)?;
+    let name = if entry.name.is_empty() {
+        current.as_str()
+    } else {
+        entry.name.as_str()
+    };
+    if entry.updated <= 0 {
+        return Some(format!("{name} · 从未更新"));
+    }
+    let span_ms = now_ms - entry.updated;
+    let minutes = span_ms as f64 / 60_000.0;
+    let hours = span_ms as f64 / 3_600_000.0;
+    let days = span_ms as f64 / 86_400_000.0;
+    let age = if minutes < 1.0 {
+        "刚刚".to_string()
+    } else if hours < 1.0 {
+        format!("{:.0} 分钟前", minutes)
+    } else if days < 1.0 {
+        format!("{:.0} 小时前", hours)
+    } else {
+        format!("{:.0} 天前", days)
+    };
+    Some(format!("{name} · {age}"))
+}
+
 /// 把某个条目设成新值。`value` 对 toggle 是 `"on"` / `"off"`，
 /// 对 choice 是选项文本，对 number 是数字字符串。
 pub fn apply(id: &str, value: &str) -> Result<String> {
@@ -232,6 +463,7 @@ pub fn apply(id: &str, value: &str) -> Result<String> {
     };
 
     let output = run_script(&command, Some(value), spec.limit())?;
+    invalidate_cache(&spec.id());
     // 动作类条目直接用脚本最后一行当提示（例如「已更新并重启 Clash Party」）
     if spec.kind == SpecKind::Action {
         let message = output.lines().last().unwrap_or("").trim().to_string();
@@ -729,5 +961,35 @@ set = "perf {value}"
         );
         // 用户自己的 cmd 命令原样显示
         assert_eq!(display_command("echo 1"), "echo 1");
+    }
+
+    #[test]
+    fn parses_clash_profile_yaml_like_script() {
+        let yaml = r#"
+current: p2
+items:
+  - id: p1
+    name: 备用节点
+    updated: 0
+  - id: p2
+    name: 云上极速
+    updated: 1000000000
+"#;
+        // 刚刚
+        assert_eq!(
+            parse_clash_profile_yaml(yaml, 1_000_020_000).as_deref(),
+            Some("云上极速 · 刚刚")
+        );
+        // 3 小时前
+        assert_eq!(
+            parse_clash_profile_yaml(yaml, 1_000_000_000 + 3 * 3_600_000).as_deref(),
+            Some("云上极速 · 3 小时前")
+        );
+        // 从未更新
+        let yaml_zero = yaml.replace("current: p2", "current: p1");
+        assert_eq!(
+            parse_clash_profile_yaml(&yaml_zero, 2_000_000_000).as_deref(),
+            Some("备用节点 · 从未更新")
+        );
     }
 }

@@ -42,7 +42,7 @@ impl WindowsWindowInner {
             WM_ACTIVATE => self.handle_activate_msg(wparam),
             WM_CREATE => self.handle_create_msg(handle),
             WM_MOVE => self.handle_move_msg(handle, lparam),
-            WM_SIZE => self.handle_size_msg(wparam, lparam),
+            WM_SIZE => self.handle_size_msg(handle, wparam, lparam),
             WM_GETMINMAXINFO => self.handle_get_min_max_info_msg(lparam),
             WM_ENTERSIZEMOVE | WM_ENTERMENULOOP => self.handle_size_move_loop(handle),
             WM_EXITSIZEMOVE | WM_EXITMENULOOP => self.handle_size_move_loop_exit(handle),
@@ -167,7 +167,7 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    fn handle_size_msg(&self, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+    fn handle_size_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
         let mut lock = self.state.borrow_mut();
 
         // Don't resize the renderer when the window is minimized, but record that it was minimized so
@@ -191,6 +191,11 @@ impl WindowsWindowInner {
         drop(lock);
 
         self.handle_size_change(new_size, scale_factor, should_resize_renderer);
+        if should_resize_renderer {
+            // WinRT 视觉树与 SwapChain ResizeBuffers 已在 handle_size_change 更新，
+            // 立即重绘并 Present 一帧，避免等下一个 VSync 期间闪出空白/拉伸帧。
+            self.draw_window(handle, false);
+        }
         Some(0)
     }
 

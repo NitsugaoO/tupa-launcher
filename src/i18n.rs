@@ -660,6 +660,17 @@ pub fn control_unavailable() -> &'static str {
     t("不可用", "n/a")
 }
 
+pub fn control_loading() -> &'static str {
+    t("…", "…")
+}
+
+pub fn control_loading_hint() -> &'static str {
+    t(
+        "状态正在读取中，稍候再试",
+        "Still reading current state, try again in a moment",
+    )
+}
+
 pub fn control_unavailable_hint() -> &'static str {
     t(
         "读不到当前状态（设备不支持或脚本失败）",

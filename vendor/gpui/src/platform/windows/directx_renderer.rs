@@ -56,6 +56,7 @@ pub(crate) struct DirectXRenderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    pending_comp_size: Option<(u32, u32)>,
     backdrop: bool,
     corner_radius_px: Option<f32>,
     font_info: &'static FontInfo,
@@ -178,6 +179,7 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
+            pending_comp_size: None,
             backdrop: false,
             corner_radius_px: None,
             font_info: Self::get_font_info(),
@@ -236,7 +238,13 @@ impl DirectXRenderer {
     #[inline]
     fn present(&mut self) -> Result<()> {
         let result = unsafe { self.resources.swap_chain.Present(0, DXGI_PRESENT(0)) };
-        result.ok().context("Presenting swap chain failed")
+        result.ok().context("Presenting swap chain failed")?;
+        if let Some((width, height)) = self.pending_comp_size.take()
+            && let Some(comp) = &mut self.direct_composition
+        {
+            comp.set_size(width, height)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) {
@@ -309,6 +317,7 @@ impl DirectXRenderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.pending_comp_size = None;
 
         unsafe {
             self.devices
@@ -383,8 +392,10 @@ impl DirectXRenderer {
 
         self.resources
             .recreate_resources(&self.devices, width, height)?;
-        if let Some(comp) = &mut self.direct_composition {
-            comp.set_size(width, height)?;
+        if self.direct_composition.is_some() {
+            // 等新尺寸的第一帧 Present 之后再同步更新 WinRT 视觉树尺寸，
+            // 避免 backdrop / clip 先放大而 SwapChain 还是旧尺寸。
+            self.pending_comp_size = Some((width, height));
         }
         unsafe {
             self.devices
@@ -890,7 +901,11 @@ impl DirectComposition {
         let interop: ICompositorInterop = self.compositor.cast()?;
         let surface = unsafe { interop.CreateCompositionSurfaceForSwapChain(swap_chain)? };
         let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
-        brush.SetStretch(CompositionStretch::Fill)?;
+        // 禁止拉伸并钉在左上角：窗口尺寸变化与 SwapChain Present 之间若差一帧，
+        // Fill 会把上一帧整窗内容纵向拉/压成「拉伸帧」。
+        brush.SetStretch(CompositionStretch::None)?;
+        brush.SetHorizontalAlignmentRatio(0.0)?;
+        brush.SetVerticalAlignmentRatio(0.0)?;
         self.content_visual.SetBrush(&brush)?;
         Ok(())
     }

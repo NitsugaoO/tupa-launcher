@@ -20,6 +20,8 @@ pub mod switch;
 pub mod web;
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 
@@ -155,6 +157,8 @@ pub enum Control {
     },
     /// 只读信息 + 一个动作：状态列显示 `detail`，回车执行（例如「更新订阅」）
     Action { detail: String },
+    /// 状态还在后台读取中（渐进式加载的占位）
+    Loading,
     /// 读不到当前状态（脚本失败 / 设备不支持）
     Unavailable,
 }
@@ -179,6 +183,7 @@ impl Control {
             Control::Choice { options, index } => options.get(*index).cloned().unwrap_or_default(),
             Control::Number { value, suffix, .. } => format!("{value}{suffix}"),
             Control::Action { detail } => detail.clone(),
+            Control::Loading => crate::i18n::control_loading().to_string(),
             Control::Unavailable => crate::i18n::control_unavailable().to_string(),
         }
     }
@@ -211,7 +216,7 @@ impl Control {
                 *value = (*value + delta as i64 * (*step).max(1)).clamp(*min, *max);
                 true
             }
-            Control::Run | Control::Action { .. } | Control::Unavailable => false,
+            Control::Run | Control::Action { .. } | Control::Loading | Control::Unavailable => false,
         }
     }
 }
@@ -459,6 +464,15 @@ pub trait Provider: Send {
     /// - `flags`：写在关键字上的修饰符，如 `:run:admin ipconfig` 里的 `admin`
     fn query(&self, args: &str, flags: &[String]) -> Vec<Item>;
 
+    /// 渐进式查询（供 GUI/TUI worker 线程使用）。
+    ///
+    /// 默认直接调同步 [`Self::query`] 发一次结果；慢状态 provider（如 `@set`）可覆写它，
+    /// 先立即下发占位列表，再在独立线程里探测完状态后补发更新。
+    fn query_progressive(&self, args: &str, flags: &[String], stream: QueryStream) {
+        let items = self.query(args, flags);
+        stream.send(items, false);
+    }
+
     /// 这一组结果有几列、各自怎么分宽度（见 [`Column`]）
     fn columns(&self) -> &'static [Column] {
         DEFAULT_COLUMNS
@@ -688,6 +702,8 @@ pub enum Evt {
         items: Vec<Item>,
         columns: &'static [Column],
         layout: RowLayout,
+        /// 渐进回填更新时保持当前选中项，避免把用户光标重置回第一行
+        keep_selection: bool,
     },
     /// 写操作完成（`Err` 里是要显示在状态栏的错误）
     Applied {
@@ -696,11 +712,43 @@ pub enum Evt {
     },
 }
 
+/// 渐进查询的下发通道（可跨线程 `Clone` 到后台探测线程）
+#[derive(Clone)]
+pub struct QueryStream {
+    pub generation: u64,
+    pub latest_gen: Arc<AtomicU64>,
+    pub columns: &'static [Column],
+    pub layout: RowLayout,
+    pub evt_tx: Sender<Evt>,
+}
+
+impl QueryStream {
+    pub fn is_current(&self) -> bool {
+        self.latest_gen.load(Ordering::Acquire) == self.generation
+    }
+
+    pub fn send(&self, items: Vec<Item>, keep_selection: bool) -> bool {
+        if !self.is_current() {
+            return false;
+        }
+        self.evt_tx
+            .send(Evt::Results {
+                generation: self.generation,
+                items,
+                columns: self.columns,
+                layout: self.layout,
+                keep_selection,
+            })
+            .is_ok()
+    }
+}
+
 /// 单线程 worker：串行执行查询，并且**只执行排到最前面的那一条**，
 /// 这样快速打字时不会堆积一堆 `es.exe` 进程。
 pub fn spawn_worker(providers: Vec<Box<dyn Provider>>) -> (Sender<Cmd>, Receiver<Evt>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
     let (evt_tx, evt_rx) = mpsc::channel::<Evt>();
+    let latest_gen = Arc::new(AtomicU64::new(0));
 
     thread::spawn(move || {
         while let Ok(first) = cmd_rx.recv() {
@@ -732,17 +780,24 @@ pub fn spawn_worker(providers: Vec<Box<dyn Provider>>) -> (Sender<Cmd>, Receiver
                 continue;
             };
 
-            let (items, columns, layout) = match providers.get(provider) {
-                Some(p) => (p.query(&args, &flags), p.columns(), p.layout()),
-                None => (Vec::new(), DEFAULT_COLUMNS, RowLayout::Aligned),
-            };
+            latest_gen.store(generation, Ordering::Release);
 
-            if evt_tx
+            if let Some(p) = providers.get(provider) {
+                let stream = QueryStream {
+                    generation,
+                    latest_gen: latest_gen.clone(),
+                    columns: p.columns(),
+                    layout: p.layout(),
+                    evt_tx: evt_tx.clone(),
+                };
+                p.query_progressive(&args, &flags, stream);
+            } else if evt_tx
                 .send(Evt::Results {
                     generation,
-                    items,
-                    columns,
-                    layout,
+                    items: Vec::new(),
+                    columns: DEFAULT_COLUMNS,
+                    layout: RowLayout::Aligned,
+                    keep_selection: false,
                 })
                 .is_err()
             {
