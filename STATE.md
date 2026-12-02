@@ -1,6 +1,6 @@
 # tupa-launcher 状态
 
-updated: 2026-12-02 · code: `cc06f29`（修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
+updated: 2026-12-02 · code: `cc06f29` + 工作区未提交改动（WinRT Acrylic 完整效果链 + 点击移动选框 + 移除 @set 屏幕亮度与更新订阅 · 修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
 
 > 判断本文件是否过期：比较 `code` 与 `git log -1 --format=%h -- src Cargo.toml`。
 > 只改文档的提交不算过期。
@@ -12,6 +12,20 @@ updated: 2026-12-02 · code: `cc06f29`（修复打字/展开闪跳与 WinRT 拉�
 > **每次会话收尾只需要改这一个文件的两节**（阶段 / 未完成），并更新首行。
 
 ## 阶段
+
+- **WinRT Acrylic 效果链补全 + 点击移动选框 + 移除 `@set` 屏幕亮度与更新订阅（2026-12-02，工作区未提交）**：
+  1. **WinRT Acrylic 模糊半径与亮底可读性**：`vendor/gpui` 启用 D2D Effect Interop
+     （`IGraphicsEffectD2D1Interop`），在 `DirectComposition::set_luminosity` 中将
+     `HostBackdropBrush` 串联 `GaussianBlur(std_dev=30.0)` 与 `BlendEffect(D2D1_BLEND_MODE_COLOR)`
+     （WinRT `BlendEffect` 中 Color=22 与 Luminosity=23 枚举互换，实测 22 对应 Luminosity），
+     并在 `src/gui/acrylic.rs` 按 `[gui] opacity` 计算补偿后的 Luminosity alpha
+     （保留 GPUI root `SourceOver` 半透明底色以防 1px 圆角边框内缘发黑，避免双重压暗）。
+  2. **鼠标点击移动选框**：`src/gui/mod.rs` 的 `row_click_handler` 与 `row_right_click_handler`
+     在 `select(Some(index))` 后补充 `aim_marker` + `animate`，点击列表行时选框平滑滑动。
+  3. **移除 `@set` 的「屏幕亮度」与「更新订阅」**：从 `src/actions.rs`、`src/i18n.rs`、
+     `src/scripts/`（4 个 `.ps1` 移入回收站）及 `README.md` / `config.example.toml` 中移除
+     `brightness` 与 `clash-subscription` 内置项（`SpecKind::Action` / `Number` 引擎能力保留，
+     用户仍可在 `actions.toml` 自定义）。
 
 - **打字/展开闪跳与 WinRT 拉伸帧修复 + chip 绑定选框（2026-12-02）**：
   1. `vendor/gpui/src/platform/windows/directx_renderer.rs`：`SurfaceBrush` 从
@@ -33,12 +47,12 @@ updated: 2026-12-02 · code: `cc06f29`（修复打字/展开闪跳与 WinRT 拉�
   原 `Switch::query` 对 6 项并行冷启动 `powershell.exe` 且全完才返回（实测 1350ms）。
   1. `src/actions.rs` & `Cargo.toml`：内置 `dark-mode`（`RegGetValueW`）、
      `keep-awake`（`CreateToolhelp32Snapshot`）、`clash-subscription`
-     （直接解析 `profile.yaml`）在不被用户 `actions.toml` 覆盖时走原生 Rust 快读；
+     （直接解析 `profile.yaml` ← `clash-subscription` 已于 2026-12-02 从内置项移除）在不被用户 `actions.toml` 覆盖时走原生 Rust 快读；
      新增 5s 状态缓存（`apply` 写操作后失效）。
   2. `src/providers/mod.rs`、`switch.rs`、`app.rs`、`i18n.rs`、`ui.rs`、`gui/mod.rs`：
      `Control` 新增 `Loading`（`…`），`Provider` 新增 `query_progressive`。
      `@set` 立即下发全部选项（快读/缓存带真实状态、未缓存慢项先显示 `…`），
-     独立线程并发跑完慢项（Vantage / 亮度 / 自定义项）后按同 `generation` +
+     独立线程并发跑完慢项（Vantage / 亮度 ← 亮度已于 2026-12-02 从内置项移除 / 自定义项）后按同 `generation` +
      `keep_selection: true` 原地回填；CLI `--query "@set"` 仍同步返回完整结果（~1s）。
 
 - **亚克力圆角零溢出 + 边框圆润抗锯齿（2026-11-28，WinRT 重构）**：
