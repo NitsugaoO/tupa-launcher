@@ -7,16 +7,35 @@
 //!   由 [`transparency_available`] 每 1.5s 检测并通知面板自动回落为不透明主题色。
 
 use anyhow::Result;
-use gpui::{Window, WindowBackgroundAppearance};
+use gpui::{Rgba, Window, WindowBackgroundAppearance};
 
-/// 打开亚克力（底层 `HostBackdropBrush`）。
-pub fn enable(window: &Window) -> Result<()> {
+/// 打开亚克力（底层 `HostBackdropBrush` + 补偿后的 WinUI Luminosity 亮度压制）。
+///
+/// GPUI 上层还会用 `opacity` 对 `bg` 做一次 `SourceOver` 混合（相当于已经贡献了 `opacity`
+/// 的亮度压制），若底层再直接给 `0.68..0.96`，两层叠乘会变成 `0.87+` 导致偏黑太重。
+/// 因此这里先按总目标亮度压制减去上层 `opacity` 的贡献：
+/// `lum_winrt = (target_lum - opacity) / (1 - opacity)`（并留一点保底压暗白底），
+/// 这样最终叠加出来的通透度与亮度就和 Windows Terminal（WinUI `AcrylicBrush`）一致。
+pub fn enable(window: &Window, bg: Rgba, opacity: f32) -> Result<()> {
+    let opacity = opacity.clamp(0.0, 1.0);
+    // WinUI 自动映射的等效总亮度压制（微幅提高底限让 0.60 在纯白下也不发灰）
+    let target_lum = (opacity * 0.88 + 0.15).clamp(0.72, 0.96);
+    let lum_winrt = if opacity >= 0.99 {
+        0.0
+    } else {
+        ((target_lum - opacity) / (1.0 - opacity)).clamp(0.18, 0.85)
+    };
+    window.set_backdrop_luminosity(Some(Rgba {
+        a: lum_winrt,
+        ..bg
+    }));
     window.set_background_appearance(WindowBackgroundAppearance::Blurred);
     Ok(())
 }
 
 /// 关闭亚克力（退回普通透明层，由 GPUI 自己画不透明底色）。
 pub fn disable(window: &Window) -> Result<()> {
+    window.set_backdrop_luminosity(None);
     window.set_background_appearance(WindowBackgroundAppearance::Transparent);
     Ok(())
 }

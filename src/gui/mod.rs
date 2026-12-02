@@ -2498,6 +2498,8 @@ fn row_click_handler(
             panel.list_mode = true;
             panel.hint_open = true;
             panel.app.list_state.select(Some(index));
+            panel.aim_marker(index as f32 * panel.row_height());
+            panel.animate();
             if double {
                 panel.run_selected(window, cx);
             }
@@ -2517,6 +2519,8 @@ fn row_right_click_handler(
         let y = f32::from(event.position.y);
         let _ = panel.update(cx, |panel, cx| {
             panel.app.list_state.select(Some(index));
+            panel.aim_marker(index as f32 * panel.row_height());
+            panel.animate();
             panel.menu = if panel.app.menu_for(index).is_empty() {
                 None
             } else {
@@ -3104,7 +3108,7 @@ impl Render for Panel {
                 let result = if self.opaque_fallback {
                     acrylic::disable(window)
                 } else {
-                    acrylic::enable(window)
+                    acrylic::enable(window, self.palette.background, self.opacity)
                 };
                 if let Err(error) = result {
                     crate::tray::log(&format!("[tupa-gui] 亚克力没挂上：{error:#}"));
@@ -3119,7 +3123,7 @@ impl Render for Panel {
                 let result = if self.opaque_fallback {
                     acrylic::disable(window)
                 } else {
-                    acrylic::enable(window)
+                    acrylic::enable(window, self.palette.background, self.opacity)
                 };
                 if let Err(error) = result {
                     crate::tray::log(&format!("[tupa-gui] 亚克力切换失败：{error:#}"));

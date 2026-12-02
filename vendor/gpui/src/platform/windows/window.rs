@@ -768,6 +768,15 @@ impl PlatformWindow for WindowsWindow {
             .log_err();
     }
 
+    fn set_backdrop_luminosity(&self, color: Option<Rgba>) {
+        self.0
+            .state
+            .borrow_mut()
+            .renderer
+            .set_backdrop_luminosity(color)
+            .log_err();
+    }
+
     fn set_corner_radius(&self, radius: Option<Pixels>) {
         let mut lock = self.0.state.borrow_mut();
         lock.corner_radius = radius;

@@ -7,15 +7,25 @@ use std::{
 use ::util::ResultExt;
 use anyhow::{Context, Result};
 use windows::{
+    Foundation::{IPropertyValue, PropertyValue},
+    Graphics::Effects::{IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl},
     System::{DispatcherQueue, DispatcherQueueController},
     UI::Composition::{
-        CompositionClip, CompositionGeometricClip, CompositionRoundedRectangleGeometry,
-        CompositionStretch, Compositor, ContainerVisual, Desktop::DesktopWindowTarget,
-        SpriteVisual, Visual,
+        CompositionBackdropBrush, CompositionBrush, CompositionClip,
+        CompositionEffectSourceParameter, CompositionGeometricClip,
+        CompositionRoundedRectangleGeometry, CompositionStretch, Compositor, ContainerVisual,
+        Desktop::DesktopWindowTarget, SpriteVisual, Visual,
     },
     Win32::{
-        Foundation::HWND,
+        Foundation::{E_BOUNDS, E_INVALIDARG, HWND},
         Graphics::{
+            Direct2D::{
+                CLSID_D2D1Blend, CLSID_D2D1Flood, CLSID_D2D1GaussianBlur,
+                Common::{D2D1_BLEND_MODE, D2D1_BLEND_MODE_COLOR, D2D1_BORDER_MODE_HARD},
+                D2D1_BLEND_PROP_MODE, D2D1_FLOOD_PROP_COLOR, D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED,
+                D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+                D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+            },
             Direct3D::*,
             Direct3D11::*,
             DirectWrite::*,
@@ -26,9 +36,13 @@ use windows::{
             Composition::{ICompositorDesktopInterop, ICompositorInterop},
             CreateDispatcherQueueController, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT,
             DispatcherQueueOptions,
+            Graphics::Direct2D::{
+                GRAPHICS_EFFECT_PROPERTY_MAPPING, IGraphicsEffectD2D1Interop,
+                IGraphicsEffectD2D1Interop_Impl,
+            },
         },
     },
-    core::Interface,
+    core::{GUID, HSTRING, Interface, PCWSTR, implement},
 };
 
 use crate::{
@@ -58,6 +72,7 @@ pub(crate) struct DirectXRenderer {
     direct_composition: Option<DirectComposition>,
     pending_comp_size: Option<(u32, u32)>,
     backdrop: bool,
+    backdrop_luminosity: Option<[f32; 4]>,
     corner_radius_px: Option<f32>,
     font_info: &'static FontInfo,
 }
@@ -110,6 +125,7 @@ struct DirectComposition {
     target: DesktopWindowTarget,
     root: ContainerVisual,
     backdrop_visual: SpriteVisual,
+    host_backdrop_brush: CompositionBackdropBrush,
     content_visual: SpriteVisual,
     clip_geometry: CompositionRoundedRectangleGeometry,
     clip: CompositionGeometricClip,
@@ -181,6 +197,7 @@ impl DirectXRenderer {
             direct_composition,
             pending_comp_size: None,
             backdrop: false,
+            backdrop_luminosity: None,
             corner_radius_px: None,
             font_info: Self::get_font_info(),
         })
@@ -190,6 +207,18 @@ impl DirectXRenderer {
         self.backdrop = enabled;
         if let Some(comp) = &mut self.direct_composition {
             comp.set_backdrop(enabled)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_backdrop_luminosity(&mut self, color: Option<Rgba>) -> Result<()> {
+        let rgba = color.map(|c| [c.r, c.g, c.b, c.a.clamp(0.0, 1.0)]);
+        if self.backdrop_luminosity == rgba {
+            return Ok(());
+        }
+        self.backdrop_luminosity = rgba;
+        if let Some(comp) = &mut self.direct_composition {
+            comp.set_luminosity(rgba)?;
         }
         Ok(())
     }
@@ -306,6 +335,7 @@ impl DirectXRenderer {
             composition.set_swap_chain(&resources.swap_chain)?;
             composition.set_size(self.resources.width, self.resources.height)?;
             composition.set_corner_radius(self.corner_radius_px)?;
+            composition.set_luminosity(self.backdrop_luminosity)?;
             composition.set_backdrop(self.backdrop)?;
             Some(composition)
         };
@@ -860,6 +890,112 @@ fn ensure_dispatcher_queue() -> Result<()> {
     })
 }
 
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct D2DEffectNode {
+    id: GUID,
+    name: RefCell<HSTRING>,
+    properties: Vec<(u32, IPropertyValue)>,
+    sources: Vec<IGraphicsEffectSource>,
+}
+
+impl D2DEffectNode {
+    fn flood(rgba: [f32; 4]) -> Result<IGraphicsEffectSource> {
+        let color = PropertyValue::CreateSingleArray(&rgba)?.cast::<IPropertyValue>()?;
+        Ok(Self {
+            id: CLSID_D2D1Flood,
+            name: RefCell::new(HSTRING::new()),
+            properties: vec![(D2D1_FLOOD_PROP_COLOR.0 as u32, color)],
+            sources: Vec::new(),
+        }
+        .into())
+    }
+
+    fn blur(std_dev: f32, source: IGraphicsEffectSource) -> Result<IGraphicsEffectSource> {
+        let std_dev = PropertyValue::CreateSingle(std_dev)?.cast::<IPropertyValue>()?;
+        let opt = PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32)?
+            .cast::<IPropertyValue>()?;
+        let border = PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD.0 as u32)?
+            .cast::<IPropertyValue>()?;
+        Ok(Self {
+            id: CLSID_D2D1GaussianBlur,
+            name: RefCell::new(HSTRING::new()),
+            properties: vec![
+                (D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, std_dev),
+                (D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32, opt),
+                (D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, border),
+            ],
+            sources: vec![source],
+        }
+        .into())
+    }
+
+    fn blend(
+        mode: D2D1_BLEND_MODE,
+        background: IGraphicsEffectSource,
+        foreground: IGraphicsEffectSource,
+    ) -> Result<IGraphicsEffect> {
+        let mode_val = PropertyValue::CreateUInt32(mode.0 as u32)?.cast::<IPropertyValue>()?;
+        Ok(Self {
+            id: CLSID_D2D1Blend,
+            name: RefCell::new(HSTRING::new()),
+            properties: vec![(D2D1_BLEND_PROP_MODE.0 as u32, mode_val)],
+            sources: vec![background, foreground],
+        }
+        .into())
+    }
+}
+
+impl IGraphicsEffectSource_Impl for D2DEffectNode_Impl {}
+
+impl IGraphicsEffect_Impl for D2DEffectNode_Impl {
+    fn Name(&self) -> windows::core::Result<HSTRING> {
+        Ok(self.name.borrow().clone())
+    }
+
+    fn SetName(&self, name: &HSTRING) -> windows::core::Result<()> {
+        *self.name.borrow_mut() = name.clone();
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectD2D1Interop_Impl for D2DEffectNode_Impl {
+    fn GetEffectId(&self) -> windows::core::Result<GUID> {
+        Ok(self.id)
+    }
+
+    fn GetNamedPropertyMapping(
+        &self,
+        _name: &PCWSTR,
+        _index: *mut u32,
+        _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> windows::core::Result<()> {
+        Err(E_INVALIDARG.into())
+    }
+
+    fn GetPropertyCount(&self) -> windows::core::Result<u32> {
+        Ok(self.properties.len() as u32)
+    }
+
+    fn GetProperty(&self, index: u32) -> windows::core::Result<IPropertyValue> {
+        self.properties
+            .iter()
+            .find(|(prop_index, _)| *prop_index == index)
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| E_BOUNDS.into())
+    }
+
+    fn GetSource(&self, index: u32) -> windows::core::Result<IGraphicsEffectSource> {
+        self.sources
+            .get(index as usize)
+            .cloned()
+            .ok_or_else(|| E_BOUNDS.into())
+    }
+
+    fn GetSourceCount(&self) -> windows::core::Result<u32> {
+        Ok(self.sources.len() as u32)
+    }
+}
+
 impl DirectComposition {
     pub fn new(hwnd: HWND) -> Result<Self> {
         ensure_dispatcher_queue()?;
@@ -868,8 +1004,8 @@ impl DirectComposition {
         let target = unsafe { interop.CreateDesktopWindowTarget(hwnd, true)? };
         let root = compositor.CreateContainerVisual()?;
         let backdrop_visual = compositor.CreateSpriteVisual()?;
-        let backdrop_brush = compositor.CreateHostBackdropBrush()?;
-        backdrop_visual.SetBrush(&backdrop_brush)?;
+        let host_backdrop_brush = compositor.CreateHostBackdropBrush()?;
+        backdrop_visual.SetBrush(&host_backdrop_brush)?;
         backdrop_visual.SetIsVisible(false)?;
         let content_visual = compositor.CreateSpriteVisual()?;
         root.Children()?
@@ -886,6 +1022,7 @@ impl DirectComposition {
             target,
             root,
             backdrop_visual,
+            host_backdrop_brush,
             content_visual,
             clip_geometry,
             clip,
@@ -895,6 +1032,39 @@ impl DirectComposition {
         };
         this.update_geometry()?;
         Ok(this)
+    }
+
+    pub fn set_luminosity(&self, rgba: Option<[f32; 4]>) -> Result<()> {
+        let Some(rgba) = rgba.filter(|c| c[3] > 0.0) else {
+            self.backdrop_visual.SetBrush(&self.host_backdrop_brush)?;
+            return Ok(());
+        };
+        let param = CompositionEffectSourceParameter::Create(&windows::core::HSTRING::from("Backdrop"))?;
+        let backdrop_src: IGraphicsEffectSource = param.cast()?;
+        // HostBackdropBrush 自带的系统模糊半径偏小（在文字/格子上仍能辨认轮廓）；
+        // 先再叠一层 D2D GaussianBlur(30.0, Hard) 匹配 WinUI AcrylicBrush 的磨砂扩散半径，
+        // 若该驱动/系统组合不支持串联高斯模糊则回退到无额外模糊的 Luminosity 图。
+        let flood_src = D2DEffectNode::flood(rgba)?;
+        let build_brush = |blurred: bool| -> Result<CompositionBrush> {
+            let source = if blurred {
+                D2DEffectNode::blur(30.0, backdrop_src.clone())?
+            } else {
+                backdrop_src.clone()
+            };
+            // WinRT Composition 的 BlendEffect 里 Color(22) 与 Luminosity(23) 枚举值互换，
+            // 与 WinUI AcrylicBrush / msime-windows 一致，这里传 D2D1_BLEND_MODE_COLOR 执行亮度压制。
+            let effect = D2DEffectNode::blend(D2D1_BLEND_MODE_COLOR, source, flood_src.clone())?;
+            let factory = self.compositor.CreateEffectFactory(&effect)?;
+            let brush = factory.CreateBrush()?;
+            brush.SetSourceParameter(
+                &windows::core::HSTRING::from("Backdrop"),
+                &self.host_backdrop_brush.cast::<CompositionBrush>()?,
+            )?;
+            Ok(brush.cast::<CompositionBrush>()?)
+        };
+        let brush = build_brush(true).or_else(|_| build_brush(false))?;
+        self.backdrop_visual.SetBrush(&brush)?;
+        Ok(())
     }
 
     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
