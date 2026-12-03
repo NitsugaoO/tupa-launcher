@@ -1,6 +1,6 @@
 # tupa-launcher 状态
 
-updated: 2026-12-02 · code: `e2a838d`（WinRT Acrylic 完整效果链 + 点击移动选框 + 移除 @set 屏幕亮度与更新订阅 · 修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
+updated: 2026-12-03 · code: `e2a838d`（同上：本次只改本机 config.toml，未动代码。新增本机配置米哈游启动器 / 绝区零 75 条 · 修 Windhawk 失效 · WinRT Acrylic 完整效果链 + 点击移动选框 + 移除 @set 屏幕亮度与更新订阅 · 修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
 
 > 判断本文件是否过期：比较 `code` 与 `git log -1 --format=%h -- src Cargo.toml`。
 > 只改文档的提交不算过期。
@@ -12,6 +12,18 @@ updated: 2026-12-02 · code: `e2a838d`（WinRT Acrylic 完整效果链 + 点击�
 > **每次会话收尾只需要改这一个文件的两节**（阶段 / 未完成），并更新首行。
 
 ## 阶段
+
+- **本机 `config.toml` 加米哈游启动器 / 绝区零，修 Windhawk 失效（2026-12-03，只改本机配置，未动代码）**：
+  `[[apps]]` 73 → 75。两条都走开始菜单 `.lnk`（`%APPDATA%\…\Programs\米哈游启动器\` 下，
+  `.lnk` 指向同一个 `D:\Program Files\miHoYo Launcher\launcher.exe`，绝区零那条带 `--game=nap_cn`）：
+  - **绝区零必须显式给 `icon`**：launcher 自带的米哈游通用图标会让两行撞脸，指到
+    `%APPDATA%\miHoYo\HYP\1_1\ico\nap_cn.ico`（124KB 多尺寸，`image` 已开 `ico` feature 能解）；
+    实测 `--icons` 报「自定义 …nap_cn.ico」，面板截图确认是真绝区零头像。
+  - **Windhawk 从 scoop 改官方安装到 `C:\Program Files\Windhawk\`**，PATH 里不再有 `windhawk`
+    命令，旧配置裸写命令 → `--check` 报 ✗；改指向真实 exe 后恢复。
+  - 另：`max_results` 的注释条数同步成 75。备份 `config.toml.bak-20261203-235436`。
+  实测 `--check` **75 项全通**、`--icons` **75/75**、`@app zzz` / `@app 米哈游` / `@app 绝区零` 命中正确。
+  **注意**：开始菜单里另有「云·绝区零」（云游戏客户端），不是这条。
 
 - **WinRT Acrylic 效果链补全 + 点击移动选框 + 移除 `@set` 屏幕亮度与更新订阅（2026-12-02）**：
   1. **WinRT Acrylic 模糊半径与亮底可读性**：`vendor/gpui` 启用 D2D Effect Interop
