@@ -1,6 +1,6 @@
 # tupa-launcher 状态
 
-updated: 2026-12-03 · code: `e2a838d`（同上：本次只改本机 config.toml，未动代码。新增本机配置米哈游启动器 / 绝区零 75 条 · 修 Windhawk 失效 · WinRT Acrylic 完整效果链 + 点击移动选框 + 移除 @set 屏幕亮度与更新订阅 · 修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
+updated: 2026-12-13 · code: `e2a838d`（工作区含未提交改动：Win11 26H2 @set 节能模式快捷设置两步点击适配。新增本机配置米哈游启动器 / 绝区零 75 条 · 修 Windhawk 失效 · WinRT Acrylic 完整效果链 + 点击移动选框 + 移除 @set 屏幕亮度与更新订阅 · 修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
 
 > 判断本文件是否过期：比较 `code` 与 `git log -1 --format=%h -- src Cargo.toml`。
 > 只改文档的提交不算过期。
@@ -12,6 +12,20 @@ updated: 2026-12-03 · code: `e2a838d`（同上：本次只改本机 config.toml
 > **每次会话收尾只需要改这一个文件的两节**（阶段 / 未完成），并更新首行。
 
 ## 阶段
+
+- **Win11 26H2 `@set` 节能模式快捷设置两步点击适配（2026-12-13）**：
+  系统更新到 Windows 11 26H2（Build `26300.10251`）后，`Win+A` 快捷设置第 2 行第 3 列原有独立
+  「节能模式」磁贴改为带子菜单的「电源和电池 >」（`Microsoft.QuickAction.PowerBattery`），
+  原有单步点击只进入子页而不切换开关。
+  1. `src/scripts/energy_saver_bootstrap.ps1`：改为 `Click-At` + 两步坐标函数
+     `Click-PowerMenu`（`(-89, -311)`，点击「电源和电池 >」）与 `Click-EnergyToggle`
+     （`(-50, -344)`，3072×1920 @200% 下 `(2972, 1232)`，点击子页「节能模式」滑块）。
+  2. `src/scripts/energy_saver_on_body.ps1` / `energy_saver_off_body.ps1` & `src/actions.rs`：
+     `Win+A` 后先点 `Click-PowerMenu` 等 `250ms` 再点 `Click-EnergyToggle`，
+     `energy-saver` 内置项补充 `timeout: Some(10)`（原 5s 对两步点击+等待偏紧）；
+     同步更新 `README.md`、`docs/04-switch-engine.md`、`docs/06-handover.md`、`docs/08-vantage-power-mode.md`。
+  实测 `cargo test/clippy/build --release --features gui` 全绿、`--check` 75/75，
+  `--apply energy-saver off/on` 均正确切换并回读 `EnergySaverState`（已重启 `tupa-gui.exe`）。
 
 - **本机 `config.toml` 加米哈游启动器 / 绝区零，修 Windhawk 失效（2026-12-03，只改本机配置，未动代码）**：
   `[[apps]]` 73 → 75。两条都走开始菜单 `.lnk`（`%APPDATA%\…\Programs\米哈游启动器\` 下，
@@ -540,7 +554,7 @@ updated: 2026-12-03 · code: `e2a838d`（同上：本次只改本机 config.toml
   回车恢复回 `sessions/` 原目录（重名加 `-restored-` 后缀）。回车执行后不隐藏面板、
   就地刷新（可连续处理）。批量：`:pi:cleanall[:week|:month]` 压成一条汇总项，
   回车一次处理全部（失败不中断，最后汇报）。调试：`--query "@pi:clean"`（只读，前缀按本机 `@`）
-- **节能模式改为纯鼠标点击（2026-10-31）**：不再「键盘优先、鼠标回退」。原来的
+- **节能模式改为纯鼠标点击（2026-10-31）** ← **已被「Win11 26H2 `@set` 节能模式快捷设置两步点击适配（2026-12-13）」取代**：不再「键盘优先、鼠标回退」。原来的
   `Home` → `→→↓` → `Space` 切的是**当前焦点项**，快速设置的固定按钮一增删
   （蓝牙 / 飞行模式 / 亮度），`Space` 就会误关蓝牙或开飞行模式。现在只有
   `Click-Energy`（相对屏幕右下角 `-89, -311`，按 DPI 缩放；200% 下 `(2894,1298)`），
