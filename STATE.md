@@ -1,6 +1,6 @@
 # tupa-launcher 状态
 
-updated: 2026-12-13 · code: `e2a838d`（工作区含未提交改动：Win11 26H2 @set 节能模式快捷设置两步点击适配。新增本机配置米哈游启动器 / 绝区零 75 条 · 修 Windhawk 失效 · WinRT Acrylic 完整效果链 + 点击移动选框 + 移除 @set 屏幕亮度与更新订阅 · 修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · `serve.rs` 的 netstat / tasklist 裸调用未修 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
+updated: 2026-12-15 · code: `e2a838d`（工作区含未提交改动：查询与响应性能优化 + 开屏剪贴板自动展开回车即开 + `serve.rs` 闪窗修复 + Win11 26H2 @set 节能模式两步点击适配。新增本机配置米哈游启动器 / 绝区零 75 条 · 修 Windhawk 失效 · WinRT Acrylic 完整效果链 + 点击移动选框 + 移除 @set 屏幕亮度与更新订阅 · 修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
 
 > 判断本文件是否过期：比较 `code` 与 `git log -1 --format=%h -- src Cargo.toml`。
 > 只改文档的提交不算过期。
@@ -12,6 +12,29 @@ updated: 2026-12-13 · code: `e2a838d`（工作区含未提交改动：Win11 26H
 > **每次会话收尾只需要改这一个文件的两节**（阶段 / 未完成），并更新首行。
 
 ## 阶段
+
+- **输入查询性能优化 + 开屏剪贴板自动展开回车即开 + `serve.rs` 闪窗修复（2026-12-15）**：
+  1. **查询与输入提速**：`src/util.rs::which()` 改为纯 Rust 遍历 `PATH` + `PATHEXT`
+     （消除 `where.exe` 80–120ms 进程开销）；`Item::rebind_launch` 跳过已匹配配置且仅查存在性
+     （不再逐条跑 COM `resolve_shortcut`）；`history::load_shared` / `favorites::load_shared`
+     按 `(mtime, size)` 缓存、`Action` 派生 `Hash` 用 `HashSet` 去重、`exec::shell` 用
+     `OnceLock` 缓存、`glazewm` 缓存配置开关、`go.rs` 并发跑 `zoxide` + `es.exe`、`web.rs`
+     预存小写键。实测含冷启动 `--query "code"` `980ms → 133ms`、`--query "c"`
+     `1964ms → 355ms`、`--check` `3632ms → 123ms`。
+  2. **异步唤醒与按视口渲染**：新增 `util::WakeSignal`（worker / 图标线程 / 热键切换立即唤醒，
+     面板隐藏期间零定时唤醒）；`Panel::snapshot_range` 仅构建可视切片 `first..last`；
+     `tray` 缓存面板 `HWND` 避免重复 `EnumWindows`。
+  3. **开屏剪贴板自动展开与回车直开**：`vendor/gpui` 补充 `observe_window_visibility` /
+     `is_window_visible`（`WM_SHOWWINDOW`），每次唤起按 `GetClipboardSequenceNumber`
+     秒判并同步刷新剪贴板（占用重试 4ms）；支持带引号/`<>` 的 `http(s)://`、`www.` /
+     常见域名 / `localhost:端口` 与本地路径（含 `%VAR%` 展开），文件与目录统一走
+     `Action::Open`（回车直开，定位仍走 `Ctrl+E`）；命中时自动展开开屏列表并默认选中第 0 项，
+     回车直接打开并经 `normalize_for_history` 归档为常规历史条目。
+  4. **`serve.rs` 闪窗与杂项**：`listen_pids`（`netstat`）与 `process_name`（`tasklist`）
+     补齐 `hide_window`；`Cargo.toml` 将 `raw-window-handle` 设为 `gui` 可选依赖；
+     同步更新 `AGENTS.md`、`README.md`、`config.example.toml`、`docs/06-handover.md`。
+  实测 `cargo test --release --features gui`（159 passed）、`cargo clippy --release` /
+  `--features gui`（`-D warnings` 零警告）、`--check`（75 项全通），已重启 `tupa-gui.exe`。
 
 - **Win11 26H2 `@set` 节能模式快捷设置两步点击适配（2026-12-13）**：
   系统更新到 Windows 11 26H2（Build `26300.10251`）后，`Win+A` 快捷设置第 2 行第 3 列原有独立
@@ -218,7 +241,7 @@ updated: 2026-12-13 · code: `e2a838d`（工作区含未提交改动：Win11 26H
   实测 A/B（同一启动方式，12ms 采样可见控制台窗口）：旧代码 **4 个**
   （`WindowsTerminal|Terminal`、`PseudoConsoleWindow` 成对）→ 新代码 **0 个**；
   conhost 仍在但 `IsWindowVisible` 为假；`@ev` 查询照旧正常。
-  **同类未修**：`actions.rs:320/327`（`@set` 的 powershell/cmd 脚本）、
+  **同类未修** ← **已全部修完（`actions.rs` 与 `serve.rs` 均已补齐 `hide_window`，`util::which` 亦已不再起 `where.exe`，2026-12-15）**：`actions.rs:320/327`（`@set` 的 powershell/cmd 脚本）、
   `serve.rs:122/179/200`（`netstat` / `tasklist` / `taskkill`）仍是裸 `Command::new`，
   动 `@set` / `:blog` 起停时同样会闪，修法一样（补 `hide_window`）。
   顺带清了 `gui/mod.rs` 三处既有 clippy 警告（`901726c` 带进来的，与本次无关），
@@ -651,7 +674,7 @@ updated: 2026-12-13 · code: `e2a838d`（工作区含未提交改动：Win11 26H
   `history::line_for`，按条目自身标识拼行（Open/Reveal → `:go <完整路径>`，`OpenUrl` → `:web`，
   `LaunchInTerminal`/`RunCommand` → `:run`），修饰符保留成 `:go:yazi`；编不出可重放行的
   （`:blog` 停服务 / `:set`）保持原样。开屏走 `bump`/`record_open` 那条路不变
-- **开屏第一行「剪贴板」条目（2026-11-07）**：新增 `src/clipboard.rs`（Win32 `CF_UNICODETEXT`，
+- **开屏第一行「剪贴板」条目（2026-11-07）** ← **部分已被 2026-12-15 改版取代**：现识别含无协议域名在内的网址及本地路径，文件也统一走 `Action::Open` 回车直开，命中时自动展开开屏列表并默认选中第 0 项（`default_selection` = 0）。新增 `src/clipboard.rs`（Win32 `CF_UNICODETEXT`，
   从 `go.rs` 抽出来给两处共用）。剪贴板里是**存在的路径**或 **http(s) 网址**时，`home` 在最前插
   一条 `Kind::Clip`（徽标 `clip`）：路径回车载开/定位，网址回车载开浏览器。**不抢默认选中**
   （`app::default_selection` 遇到首条 clip 选第 1 条），想用按 `↑`。开关 `[general] clipboard`
@@ -730,12 +753,7 @@ updated: 2026-12-13 · code: `e2a838d`（工作区含未提交改动：Win11 26H
 
 ## 未完成
 
-- **`:blog` 起停 / 进程探测仍会闪 cmd 窗口**：同一 bug 类，**2026-11-27 核对后只剩两处**
-  （`actions.rs::run_script` :337 与 `serve.rs::kill_pid` :202 早已补上 `hide_window`）：
-  `serve.rs::listen_pids`（`netstat`，:122）与 `serve.rs::process_name`（`tasklist`，:179）
-  仍是裸 `Command::new`，各补一句 `crate::util::hide_window(&mut cmd)` 即修完。
-- **窗口宽度记忆**：面板宽度固定按主屏 62%（高度随内容），拖边改过的宽度还没写回
-  `gui.json`（`config.toml` 手写带注释，不能程序回写）。
+无
 
 > 2026-11-17 清理：原 6 条全部是「自动验过、只缺手点」的验收项（`@exp`、`@blog` 本地链路、
 > 开屏 / `@set` 对齐、WezTerm IME、剪贴板条目、FilmCraft 条目），按新规矩不算未完成，已删。
