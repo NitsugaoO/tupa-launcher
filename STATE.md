@@ -1,6 +1,6 @@
 # tupa-launcher 状态
 
-updated: 2026-12-15 · code: `e2a838d`（工作区含未提交改动：查询与响应性能优化 + 开屏剪贴板自动展开回车即开 + `serve.rs` 闪窗修复 + Win11 26H2 @set 节能模式两步点击适配。新增本机配置米哈游启动器 / 绝区零 75 条 · 修 Windhawk 失效 · WinRT Acrylic 完整效果链 + 点击移动选框 + 移除 @set 屏幕亮度与更新订阅 · 修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
+updated: 2026-12-19 · code: `e2a838d`（工作区含未提交改动：修复剪贴板 `//...` 远程探测卡死 + `@web` 打开 `file://` 历史报错 + 开屏剪贴板改为「输入框 + 1 行 clip」紧凑态 + 本机配置新增 B Launcher 76 条 + 查询与响应性能优化 + `serve.rs` 闪窗修复 + Win11 26H2 @set 节能模式两步点击适配。新增本机配置米哈游启动器 / 绝区零 75 条 · 修 Windhawk 失效 · WinRT Acrylic 完整效果链 + 点击移动选框 + 移除 @set 屏幕亮度与更新订阅 · 修复打字/展开闪跳与 WinRT 拉伸帧 · 卡片选框绑定 chip 动画 · @set 原生快读与渐进回填 · WinRT 合成层裁剪圆角亚克力 + 修正 alpha 混合 · 本机配置 IDA Free → IDA Pro · 轮询循环退出后由 render 自愈重起 · 列表模式按退格 / Delete 先回输入框 · 图标提取改 3 线程池 · Steam 失败不再重排 · 托盘加「重启 Tupa」 · Steam `.url` 解 IconFile · wt 图标 73/74 · 面板可跨虚拟桌面显示 · 图标提取移到 worker 线程 · 启动闪窗修好 · 列表模式 + 鼠标切焦点 + 绿条跟随焦点 · ↑↓ 终端化 + 补全默认关 · chip 只留渲染（光标进块时降级） · @hist 隐藏 · 右键菜单 · 删 @pi / @run · @go → @z）
 
 > 判断本文件是否过期：比较 `code` 与 `git log -1 --format=%h -- src Cargo.toml`。
 > 只改文档的提交不算过期。
@@ -12,6 +12,26 @@ updated: 2026-12-15 · code: `e2a838d`（工作区含未提交改动：查询与
 > **每次会话收尾只需要改这一个文件的两节**（阶段 / 未完成），并更新首行。
 
 ## 阶段
+
+- **修复剪贴板 `//` 卡死 + `@web` `file://` 打不开 + clip 紧凑态 + 本机新增 B Launcher（2026-12-19）**：
+  1. **修复剪贴板 `//...` 触发 SMB 探测导致 `tupa-gui` 挂死（`AppHangB1`）**：
+     `src/providers/home.rs::clipboard_item` 在 `Path::exists()` 前跳过 `\\` 与 `//` 开头路径
+     （含 `file://server/...` 远程路径；实测剪贴板为 `//github.com/8monkey-ai/pi-media` 时
+     `go::normalize` 保留 `//` 导致主线程同步探测挂死）；同时用 `.get(..7)` 避免中文字符串边界 panic。
+  2. **修复 `@web` 打开 `file://` 历史记录报错**：`src/providers/go.rs` 新增 `file_url_to_path`
+     （大小写不敏感 `file://` / `file://localhost/`、去 `?query`/`#fragment`、百分比解码、跳过 UNC）；
+     `src/providers/web.rs::to_item` 对本地 `file://` 直接生成 `Action::Open(path)`（避开 `cmd start`
+     报错与浏览器切前台），`src/exec.rs` 的 `Action::OpenUrl` 也加一层兜底兼容老收藏/老历史。
+  3. **开屏剪贴板改为「输入框 + 1 行 clip」紧凑态**：`src/gui/mod.rs` 新增 `Panel::clip_only()`；
+     剪贴板命中且未手动 `↓` 展开 / 未进列表模式时，`desired_height()` 仅含输入行 + 分隔线 + 1 行 clip
+     （不画状态栏、不渲染其余收藏/历史）；`Enter` 直开、`↓` 展开完整列表并进列表模式、`Esc` 收回纯输入框。
+  4. **本机 `config.toml` 新增 `B Launcher`（75 → 76，未动仓库代码）**：指向
+     `D:\Games\.minecraft\b-launcher-windows.exe`（`keywords` 含 `minecraft/mc/blauncher/b-launcher/我的世界`），
+     同步更新 `max_results` 注释条数。
+  实测 `cargo test --release --features gui`（161 passed, 0 failed, 2 ignored）、
+  `cargo clippy --release --features gui -- -D warnings` 零警告、`--check` 76/76、
+  `--icons` 命中 `b-launcher-windows.exe`；剪贴板 A/B 实测 `//...` 恢复秒开响应正常（66px）、
+  URL/本地文件呈 124px clip 紧凑态，已重启 `tupa-gui.exe`。
 
 - **输入查询性能优化 + 开屏剪贴板自动展开回车即开 + `serve.rs` 闪窗修复（2026-12-15）**：
   1. **查询与输入提速**：`src/util.rs::which()` 改为纯 Rust 遍历 `PATH` + `PATHEXT`
@@ -28,7 +48,7 @@ updated: 2026-12-15 · code: `e2a838d`（工作区含未提交改动：查询与
      `is_window_visible`（`WM_SHOWWINDOW`），每次唤起按 `GetClipboardSequenceNumber`
      秒判并同步刷新剪贴板（占用重试 4ms）；支持带引号/`<>` 的 `http(s)://`、`www.` /
      常见域名 / `localhost:端口` 与本地路径（含 `%VAR%` 展开），文件与目录统一走
-     `Action::Open`（回车直开，定位仍走 `Ctrl+E`）；命中时自动展开开屏列表并默认选中第 0 项，
+     `Action::Open`（回车直开，定位仍走 `Ctrl+E`）；命中时自动展开开屏列表并默认选中第 0 项（← 已被「开屏剪贴板改为『输入框 + 1 行 clip』紧凑态」取代（2026-12-19）），
      回车直接打开并经 `normalize_for_history` 归档为常规历史条目。
   4. **`serve.rs` 闪窗与杂项**：`listen_pids`（`netstat`）与 `process_name`（`tasklist`）
      补齐 `hide_window`；`Cargo.toml` 将 `raw-window-handle` 设为 `gui` 可选依赖；
